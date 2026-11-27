@@ -1,22 +1,25 @@
-import { useState, useEffect } from "react"
+"use client"
+
+import { useState, useEffect, useCallback } from "react"
 import type { Question } from "@/components/research/question-list"
 
-interface Turn {
+export interface Turn {
   id: string
   role: "investigator" | "analyst" | "orchestrator"
   content: string
   tokens: number
   timestamp: string
+  rawContent?: unknown
 }
 
-interface Evidence {
+export interface Evidence {
   text: string
   source: string
   url: string
   type: "supporting" | "refuting"
 }
 
-interface Claim {
+export interface Claim {
   id: string
   text: string
   status: "verified" | "probable" | "uncertain" | "conflicting"
@@ -24,70 +27,222 @@ interface Claim {
   evidence: Evidence[]
 }
 
-type ResearchStatus = "planning" | "investigating" | "analyzing" | "synthesizing" | "complete" | "error" | "cancelled"
+export type ResearchStatus =
+  | "planning"
+  | "investigating"
+  | "analyzing"
+  | "synthesizing"
+  | "complete"
+  | "error"
+  | "cancelled"
+
+interface ApiTurnRow {
+  id: string
+  role: "investigator" | "analyst" | "orchestrator"
+  content: { findings?: string } | string
+  tokenUsage?: { totalTokens?: number } | null
+  createdAt: string
+}
+
+interface ApiClaimRow {
+  id: string
+  text: string
+  status: Claim["status"]
+  confidence?: string | number | null
+  evidenceLinks?: Array<{
+    evidence?: {
+      excerpt: string
+      relevanceScore?: string | null
+    } | null
+  }>
+}
+
+interface ApiQuestionRow {
+  id: string
+  question: string
+  status: Question["status"]
+  priority?: number | null
+  parentQuestionId?: string | null
+}
+
+function mapTurn(row: ApiTurnRow): Turn {
+  const findings =
+    typeof row.content === "string"
+      ? row.content
+      : typeof row.content?.findings === "string"
+        ? row.content.findings
+        : JSON.stringify(row.content, null, 2)
+  return {
+    id: row.id,
+    role: row.role,
+    content: findings,
+    tokens: row.tokenUsage?.totalTokens ?? 0,
+    timestamp: new Date(row.createdAt).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    }),
+    rawContent: row.content,
+  }
+}
+
+function mapClaim(row: ApiClaimRow): Claim {
+  const rawConf = Number(row.confidence ?? 0)
+  const pct = rawConf <= 1 ? Math.round(rawConf * 100) : Math.round(rawConf)
+  return {
+    id: row.id,
+    text: row.text,
+    status: row.status,
+    confidence: Math.max(0, Math.min(100, pct)),
+    evidence: (row.evidenceLinks ?? [])
+      .map((l) => l.evidence)
+      .filter((e): e is NonNullable<typeof e> => Boolean(e))
+      .map((e) => ({
+        text: e.excerpt,
+        source: "Retrieved evidence",
+        url: "",
+        type: row.status === "conflicting" ? "refuting" : "supporting",
+      })),
+  }
+}
+
+function mapQuestion(row: ApiQuestionRow): Question {
+  const p = row.priority ?? 0
+  return {
+    id: row.id,
+    text: row.question,
+    status: row.status,
+    priority: p >= 2 ? "high" : p === 1 ? "medium" : "low",
+    parentId: row.parentQuestionId ?? undefined,
+  }
+}
 
 export function useResearchStream(sessionId: string | null) {
+  const [title, setTitle] = useState("Research Session")
+  const [question, setQuestion] = useState("")
   const [turns, setTurns] = useState<Turn[]>([])
   const [claims, setClaims] = useState<Claim[]>([])
   const [questions, setQuestions] = useState<Question[]>([])
   const [status, setStatus] = useState<ResearchStatus>("planning")
+  const [turnCount, setTurnCount] = useState(0)
+  const [maxTurns, setMaxTurns] = useState(20)
+  const [totalTokensUsed, setTotalTokensUsed] = useState(0)
+  const [maxTokens, setMaxTokens] = useState(100000)
   const [isConnected, setIsConnected] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const refreshData = useCallback(async (id: string) => {
+    try {
+      const [sessionRes, turnsRes, claimsRes] = await Promise.all([
+        fetch(`/api/research/${id}`, { cache: "no-store" }),
+        fetch(`/api/research/${id}/turns`, { cache: "no-store" }),
+        fetch(`/api/research/${id}/claims`, { cache: "no-store" }),
+      ])
+
+      if (sessionRes.ok) {
+        const s = await sessionRes.json()
+        setTitle(s.title || s.question || "Research Session")
+        setQuestion(s.question || "")
+        if (s.status) setStatus(s.status)
+        if (typeof s.turnCount === "number") setTurnCount(s.turnCount)
+        if (typeof s.totalTokensUsed === "number") setTotalTokensUsed(s.totalTokensUsed)
+        if (typeof s.config?.maxTurns === "number") setMaxTurns(s.config.maxTurns)
+        if (typeof s.config?.maxTokens === "number") setMaxTokens(s.config.maxTokens)
+        if (Array.isArray(s.questions)) {
+          setQuestions((s.questions as ApiQuestionRow[]).map(mapQuestion))
+        }
+      } else {
+        setError("Failed to load research session")
+      }
+
+      if (turnsRes.ok) {
+        const tRows = (await turnsRes.json()) as ApiTurnRow[]
+        if (Array.isArray(tRows)) setTurns(tRows.map(mapTurn))
+      }
+
+      if (claimsRes.ok) {
+        const cRows = (await claimsRes.json()) as ApiClaimRow[]
+        if (Array.isArray(cRows)) setClaims(cRows.map(mapClaim))
+      }
+    } catch {
+      setError("Network error loading research state")
+    }
+  }, [])
 
   useEffect(() => {
     if (!sessionId) return
+    let mounted = true
 
-    // MOCK IMPLEMENTATION for UI development
-    setIsConnected(true)
-    
-    // Simulate initial load
-    setTimeout(() => {
-      setQuestions([
-        { id: "q1", text: "What is the primary bottleneck for commercialization?", status: "open", priority: "high" },
-        { id: "q2", text: "Who are the leading manufacturers?", status: "answered", priority: "medium" }
-      ])
-      
-      setTurns([
-        {
-          id: "t1",
-          role: "orchestrator",
-          content: "Initiating research session on Solid-State Batteries. Delegating initial landscape search to Investigator.",
-          tokens: 45,
-          timestamp: new Date().toLocaleTimeString()
+    const loadInitial = async () => {
+      await refreshData(sessionId)
+    }
+    void loadInitial()
+
+    const eventSource = new EventSource(`/api/research/${sessionId}/stream`)
+
+    eventSource.onopen = () => {
+      if (mounted) setIsConnected(true)
+    }
+
+    eventSource.onmessage = (event) => {
+      if (!mounted) return
+      try {
+        const data = JSON.parse(event.data) as {
+          type?: string
+          status?: ResearchStatus
+          turnCount?: number
+          totalTokensUsed?: number
+          error?: string
         }
-      ])
-      
-      setStatus("investigating")
-    }, 1000)
 
-    setTimeout(() => {
-      setTurns(prev => [...prev, {
-        id: "t2",
-        role: "investigator",
-        content: `> SEARCH: "Solid state battery commercialization bottlenecks 2024"\n\nFound 5 key articles. Primary issues appear to be:\n1. Manufacturing scalability (specifically applying solid electrolyte thinly)\n2. Interfacial resistance\n3. High material costs (lithium sulfide)`,
-        tokens: 342,
-        timestamp: new Date().toLocaleTimeString()
-      }])
-    }, 3000)
+        if (data.status) setStatus(data.status)
+        if (typeof data.turnCount === "number") setTurnCount(data.turnCount)
+        if (typeof data.totalTokensUsed === "number") setTotalTokensUsed(data.totalTokensUsed)
 
-    setTimeout(() => {
-      setStatus("analyzing")
-      setClaims([
-        {
-          id: "c1",
-          text: "Manufacturing scalability is the primary bottleneck, not fundamental chemistry.",
-          status: "probable",
-          confidence: 85,
-          evidence: [
-            { text: "Yield rates on pilot lines remain below 50%", source: "Nature Energy", url: "#", type: "supporting" }
-          ]
+        if (data.type === "turn") {
+          void refreshData(sessionId)
+        } else if (
+          data.type === "done" ||
+          data.status === "complete" ||
+          data.status === "cancelled" ||
+          data.status === "error"
+        ) {
+          if (data.error) setError(data.error)
+          void refreshData(sessionId)
+          setIsConnected(false)
+          eventSource.close()
         }
-      ])
-    }, 5000)
+      } catch {
+        // ignore parse errors
+      }
+    }
+
+    eventSource.onerror = () => {
+      if (!mounted) return
+      setIsConnected(false)
+      if (eventSource.readyState === EventSource.CLOSED) {
+        eventSource.close()
+      }
+    }
 
     return () => {
-      setIsConnected(false)
+      mounted = false
+      eventSource.close()
     }
-  }, [sessionId])
+  }, [sessionId, refreshData])
 
-  return { turns, claims, questions, status, isConnected }
+  return {
+    title,
+    question,
+    turns,
+    claims,
+    questions,
+    status,
+    turnCount,
+    maxTurns,
+    totalTokensUsed,
+    maxTokens,
+    isConnected,
+    error,
+    setStatus,
+  }
 }

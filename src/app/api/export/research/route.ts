@@ -1,54 +1,66 @@
-import { NextRequest, NextResponse } from "next/server"
-import { exportResearchToMarkdown } from "@/lib/exports/markdown-exporter"
-import { exportResearchToJSON } from "@/lib/exports/json-exporter"
-import { exportResearchToHTML } from "@/lib/exports/html-exporter"
+import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
+import { exportResearchToMarkdown } from '@/lib/exports/markdown-exporter';
+import { exportResearchToJSON } from '@/lib/exports/json-exporter';
+import { exportResearchToHTML } from '@/lib/exports/html-exporter';
+import { parseJson, requireAuth, requireResearchAccess } from '@/lib/api/auth-guard';
+import { generateReport } from '@/lib/research/report-generator';
+import { logAuditEvent } from '@/lib/usage/audit-logger';
+
+const exportResearchSchema = z.object({
+  sessionId: z.string().uuid(),
+  format: z.enum(['markdown', 'json', 'html']),
+});
 
 export async function POST(req: NextRequest) {
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
+
+  const parsed = await parseJson(req, exportResearchSchema);
+  if ('response' in parsed) return parsed.response;
+
+  const { sessionId, format } = parsed.data;
+  const access = await requireResearchAccess(sessionId, authResult.userId);
+  if ('response' in access) return access.response;
+
   try {
-    const { sessionId, format } = await req.json()
+    const report = await generateReport(sessionId);
 
-    if (!sessionId || !format) {
-      return NextResponse.json({ error: "Missing sessionId or format" }, { status: 400 })
+    let content = '';
+    let contentType = '';
+    let extension = '';
+
+    if (format === 'markdown') {
+      content = exportResearchToMarkdown(report);
+      contentType = 'text/markdown; charset=utf-8';
+      extension = 'md';
+    } else if (format === 'json') {
+      content = exportResearchToJSON(report);
+      contentType = 'application/json; charset=utf-8';
+      extension = 'json';
+    } else {
+      content = exportResearchToHTML(report);
+      contentType = 'text/html; charset=utf-8';
+      extension = 'html';
     }
 
-    const mockReport = {
-      title: "Sample Report",
-      summary: "This is a mock research report.",
-      findings: ["Finding 1", "Finding 2"],
-      sources: [{ title: "Source 1", url: "https://example.com" }]
-    }
-
-    let content = ""
-    let contentType = ""
-    let extension = ""
-
-    switch (format) {
-      case 'markdown':
-        content = exportResearchToMarkdown(mockReport)
-        contentType = 'text/markdown'
-        extension = 'md'
-        break
-      case 'json':
-        content = exportResearchToJSON(mockReport)
-        contentType = 'application/json'
-        extension = 'json'
-        break
-      case 'html':
-        content = exportResearchToHTML(mockReport)
-        contentType = 'text/html'
-        extension = 'html'
-        break
-      default:
-        return NextResponse.json({ error: "Invalid format" }, { status: 400 })
-    }
+    await logAuditEvent({
+      action: 'export.research',
+      userId: authResult.userId,
+      workspaceId: access.workspaceId,
+      resourceType: 'research_session',
+      resourceId: sessionId,
+      metadata: { format },
+    });
 
     return new NextResponse(content, {
       headers: {
         'Content-Type': contentType,
         'Content-Disposition': `attachment; filename="research-${sessionId}.${extension}"`,
       },
-    })
+    });
   } catch (error) {
-    return NextResponse.json({ error: "Export failed" }, { status: 500 })
+    console.error('Research export failed:', error);
+    return NextResponse.json({ error: 'Export failed' }, { status: 500 });
   }
 }

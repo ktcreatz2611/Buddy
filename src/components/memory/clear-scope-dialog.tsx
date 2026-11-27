@@ -20,11 +20,12 @@ export function ClearScopeDialog({ open, onOpenChange, scope, count, onConfirm }
   const [confirmText, setConfirmText] = React.useState("")
   const [isSubmitting, setIsSubmitting] = React.useState(false)
 
-  React.useEffect(() => {
-    if (open) {
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (nextOpen) {
       setConfirmText("")
     }
-  }, [open])
+    onOpenChange(nextOpen)
+  }
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -33,7 +34,7 @@ export function ClearScopeDialog({ open, onOpenChange, scope, count, onConfirm }
     try {
       setIsSubmitting(true)
       await onConfirm()
-      onOpenChange(false)
+      handleOpenChange(false)
     } finally {
       setIsSubmitting(false)
     }
@@ -42,7 +43,7 @@ export function ClearScopeDialog({ open, onOpenChange, scope, count, onConfirm }
   const isConfirmed = confirmText === "DELETE"
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-[400px] bg-zinc-950 border-red-900/50 text-zinc-100">
         <DialogHeader>
           <DialogTitle className="text-red-500 flex items-center gap-2">

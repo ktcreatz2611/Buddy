@@ -4,7 +4,8 @@ import { projects } from './projects';
 
 export const vector = customType<{ data: number[]; driverParam: string }>({
   dataType(config) {
-    return `vector(${(config as any)?.dimensions ?? 384})`;
+    const dims = (config as { dimensions?: number } | undefined)?.dimensions ?? 384;
+    return `vector(${dims})`;
   },
   toDriver(value) {
     return `[${value.join(',')}]`;

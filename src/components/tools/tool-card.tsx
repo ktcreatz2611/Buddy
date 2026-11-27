@@ -68,11 +68,13 @@ export function ToolCard({ tool }: ToolCardProps) {
         </CardFooter>
       </Card>
       
-      <ToolTester 
-        open={testerOpen} 
-        onOpenChange={setTesterOpen} 
-        tool={tool} 
-      />
+      {testerOpen && (
+        <ToolTester
+          open={testerOpen}
+          onOpenChange={setTesterOpen}
+          tool={tool}
+        />
+      )}
     </>
   )
 }

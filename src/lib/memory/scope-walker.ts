@@ -1,72 +1,89 @@
-import { eq, inArray, or, and, isNull } from 'drizzle-orm';
+import { and, desc, eq, or } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { memories } from '@/lib/db/schema/memories';
+import { isValidUuid } from '@/lib/api/auth-guard';
 
 export interface ScopedMemory {
   id: string;
   scope: 'global' | 'workspace' | 'project' | 'conversation';
+  scopeId: string | null;
   key: string;
   value: unknown;
   source: 'user' | 'agent_extracted';
 }
 
+const SCOPE_PRIORITY: Record<ScopedMemory['scope'], number> = {
+  conversation: 1,
+  project: 2,
+  workspace: 3,
+  global: 4,
+};
+
+/**
+ * Walks memories from narrowest scope (conversation) to broadest (user's global scope),
+ * deduplicating overridden keys and fitting deterministically within the token budget.
+ */
 export async function walkMemories(options: {
+  userId?: string;
   conversationId?: string;
   projectId?: string;
   workspaceId?: string;
   maxTokens?: number;
 }): Promise<ScopedMemory[]> {
-  const { conversationId, projectId, workspaceId, maxTokens = 2000 } = options;
+  const { userId, conversationId, projectId, workspaceId } = options;
+  const maxTokens = Math.max(0, options.maxTokens ?? 2000);
+  if (maxTokens === 0) return [];
 
-  // Build conditions based on provided context
   const conditions = [];
-  
-  // 1. Global (no scopeId usually, or scopeId is null, but we match by scope 'global')
-  conditions.push(eq(memories.scope, 'global'));
-  
-  // 2. Workspace
-  if (workspaceId) {
+
+  if (userId && isValidUuid(userId)) {
+    conditions.push(and(eq(memories.scope, 'global'), eq(memories.scopeId, userId)));
+  }
+  if (workspaceId && isValidUuid(workspaceId)) {
     conditions.push(and(eq(memories.scope, 'workspace'), eq(memories.scopeId, workspaceId)));
   }
-  
-  // 3. Project
-  if (projectId) {
+  if (projectId && isValidUuid(projectId)) {
     conditions.push(and(eq(memories.scope, 'project'), eq(memories.scopeId, projectId)));
   }
-  
-  // 4. Conversation
-  if (conversationId) {
+  if (conversationId && isValidUuid(conversationId)) {
     conditions.push(and(eq(memories.scope, 'conversation'), eq(memories.scopeId, conversationId)));
+  }
+
+  if (conditions.length === 0) {
+    return [];
   }
 
   const allMemories = await db.query.memories.findMany({
     where: or(...conditions),
+    orderBy: [desc(memories.updatedAt), desc(memories.id)],
   });
 
-  // Sort by priority (global -> workspace -> project -> conversation)
-  const scopePriority: Record<string, number> = {
-    global: 1,
-    workspace: 2,
-    project: 3,
-    conversation: 4,
-  };
-
-  const sortedMemories = allMemories.sort((a, b) => {
-    return (scopePriority[a.scope] || 99) - (scopePriority[b.scope] || 99);
+  // Sort narrowest-first so more specific scopes override broader scopes and survive tight budgets
+  const sorted = [...allMemories].sort((a, b) => {
+    const pDiff = (SCOPE_PRIORITY[a.scope] ?? 99) - (SCOPE_PRIORITY[b.scope] ?? 99);
+    if (pDiff !== 0) return pDiff;
+    const tDiff = b.updatedAt.getTime() - a.updatedAt.getTime();
+    if (tDiff !== 0) return tDiff;
+    return a.id.localeCompare(b.id);
   });
 
+  const seenKeys = new Set<string>();
   const selectedMemories: ScopedMemory[] = [];
   let currentTokens = 0;
 
-  for (const memory of sortedMemories) {
-    const memoryString = JSON.stringify(memory.value);
-    // rough token estimation: ~4 chars per token
-    const estimatedTokens = Math.ceil((memory.key.length + memoryString.length) / 4);
+  for (const memory of sorted) {
+    if (seenKeys.has(memory.key)) continue;
+
+    const valStr = memory.value === undefined ? 'null' : JSON.stringify(memory.value);
+    const formattedLine = `- ${memory.key}: ${valStr}\n`;
+    const estimatedTokens = Math.ceil(formattedLine.length / 4);
 
     if (currentTokens + estimatedTokens > maxTokens) {
-      break;
+      // Skip oversized entry without aborting smaller subsequent entries
+      continue;
     }
 
+    seenKeys.add(memory.key);
     selectedMemories.push(memory as ScopedMemory);
     currentTokens += estimatedTokens;
   }

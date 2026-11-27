@@ -1,52 +1,95 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { researchSessions, researchQuestions } from '@/lib/db/schema/research';
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
+import { z } from 'zod';
 import { researchQueue } from '@/lib/worker/queues';
-import { auth } from '@/lib/auth';
+import { parseJson, requireAuth, requireProjectAccess } from '@/lib/api/auth-guard';
+import { checkBudget } from '@/lib/usage/budget';
+
+const createResearchSchema = z.object({
+  projectId: z.string().uuid(),
+  question: z.string().trim().min(3).max(5000),
+  title: z.string().trim().max(200).optional(),
+  config: z
+    .object({
+      maxTurns: z.number().int().min(2).max(50).optional(),
+      maxTokens: z.number().int().min(1000).max(1_000_000).optional(),
+      maxCost: z.number().min(0.01).max(100).optional(),
+      maxWallClockSeconds: z.number().int().min(30).max(3600).optional(),
+      investigatorModelId: z.string().uuid().optional(),
+      analystModelId: z.string().uuid().optional(),
+    })
+    .optional(),
+});
 
 export async function POST(req: NextRequest) {
-  const authSession = await auth();
-  if (!authSession) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
-  const { projectId, question, config } = await req.json();
+  const parsed = await parseJson(req, createResearchSchema);
+  if ('response' in parsed) return parsed.response;
 
-  if (!projectId || !question) {
-    return NextResponse.json({ error: 'Missing projectId or question' }, { status: 400 });
+  const { projectId, question, title, config } = parsed.data;
+  const access = await requireProjectAccess(projectId, authResult.userId);
+  if ('response' in access) return access.response;
+
+  try {
+    const budgetCheck = await checkBudget(access.workspaceId);
+    if (!budgetCheck.allowed) {
+      return NextResponse.json({ error: budgetCheck.reason || 'Workspace budget exceeded' }, { status: 429 });
+    }
+
+    const researchSession = await db.transaction(async (tx) => {
+      const [inserted] = await tx
+        .insert(researchSessions)
+        .values({
+          projectId,
+          title: title || question.slice(0, 100),
+          question,
+          config: config || {},
+          status: 'planning',
+        })
+        .returning();
+
+      await tx.insert(researchQuestions).values([
+        { sessionId: inserted.id, question: `What primary evidence supports or refutes: ${question}?`, priority: 2 },
+        { sessionId: inserted.id, question: `What conflicting perspectives or caveats exist regarding ${question}?`, priority: 1 },
+      ]);
+
+      return inserted;
+    });
+
+    await researchQueue.add('research-job', { sessionId: researchSession.id }, { jobId: researchSession.id });
+
+    return NextResponse.json(researchSession, { status: 201 });
+  } catch (error) {
+    console.error('Error creating research session:', error);
+    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
-
-  const [researchSession] = await db.insert(researchSessions).values({
-    projectId,
-    question,
-    config: config || {},
-    status: 'planning',
-  }).returning();
-
-  // Decompose question (stub - would use LLM in real impl)
-  await db.insert(researchQuestions).values([
-    { sessionId: researchSession.id, question: `What is the main evidence for ${question}?`, priority: 1 },
-    { sessionId: researchSession.id, question: `Are there conflicting views on ${question}?`, priority: 2 },
-  ]);
-
-  await researchQueue.add('research-job', { sessionId: researchSession.id });
-
-  return NextResponse.json(researchSession);
 }
 
 export async function GET(req: NextRequest) {
-  const authSession = await auth();
-  if (!authSession) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
   const { searchParams } = new URL(req.url);
   const projectId = searchParams.get('projectId');
-
   if (!projectId) {
     return NextResponse.json({ error: 'Missing projectId' }, { status: 400 });
   }
 
-  const sessions = await db.query.researchSessions.findMany({
-    where: eq(researchSessions.projectId, projectId),
-  });
+  const access = await requireProjectAccess(projectId, authResult.userId);
+  if ('response' in access) return access.response;
 
-  return NextResponse.json(sessions);
+  try {
+    const sessions = await db.query.researchSessions.findMany({
+      where: eq(researchSessions.projectId, projectId),
+      orderBy: [desc(researchSessions.createdAt)],
+    });
+    return NextResponse.json(sessions);
+  } catch (error) {
+    console.error('Error fetching research sessions:', error);
+    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+  }
 }

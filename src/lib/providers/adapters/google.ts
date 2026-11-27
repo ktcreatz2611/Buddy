@@ -1,148 +1,93 @@
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
-import { streamText } from 'ai';
-import type { 
-  ProviderAdapter, 
-  ProviderCapabilities, 
-  NormalizedChatRequest, 
-  NormalizedStreamEvent, 
-  ProviderHealth, 
-  CostEstimate, 
+import { embedMany } from 'ai';
+import type {
+  ProviderAdapter,
+  ProviderCapabilities,
+  NormalizedChatRequest,
+  NormalizedStreamEvent,
+  ProviderHealth,
+  CostEstimate,
   TokenUsage,
-  ProviderError
 } from '../types';
+import { calculateCostFromRates, streamLanguageModel } from './base';
+
+const GOOGLE_PRICING: Array<{ match: string; input: number; output: number }> = [
+  { match: 'gemini-2.5-pro', input: 1.25, output: 10.0 },
+  { match: 'gemini-2.5-flash', input: 0.15, output: 0.6 },
+  { match: 'gemini-2.0-flash', input: 0.1, output: 0.4 },
+  { match: 'pro', input: 1.25, output: 5.0 },
+  { match: 'flash', input: 0.075, output: 0.3 },
+];
 
 export class GoogleAdapter implements ProviderAdapter {
   readonly id = 'google';
   readonly name = 'Google Gemini';
 
   async getCapabilities(modelKey: string): Promise<ProviderCapabilities> {
-    const isPro = modelKey.includes('pro');
-    
+    const is15Pro = modelKey.includes('1.5-pro');
+
     return {
       chat: true,
       streaming: true,
       vision: true,
       fileInput: false,
-      toolCalling: isPro,
+      toolCalling: true,
       embeddings: true,
-      maxContextTokens: isPro ? 2000000 : 1000000,
+      maxContextTokens: is15Pro ? 2000000 : 1000000,
       maxOutputTokens: 8192,
       modalities: ['text', 'image'],
-      executionContext: 'server'
+      executionContext: 'server',
     };
   }
 
   async *chatStream(req: NormalizedChatRequest, apiKey: string): AsyncIterable<NormalizedStreamEvent> {
     const google = createGoogleGenerativeAI({ apiKey });
-    
-    // Map messages
-    const aiMessages: any[] = req.messages.map(msg => {
-      const textContent = msg.content
-        .filter(c => c.type === 'text')
-        .map(c => (c as any).text)
-        .join('\n');
-        
-      return {
-        role: msg.role,
-        content: textContent,
-      };
+
+    yield* streamLanguageModel({
+      model: google(req.model),
+      req,
+      supportsStreaming: true,
+      supportsPenalties: true,
+      consolidateSystem: true,
+      supportImages: true,
     });
-
-    try {
-      const result = streamText({
-        model: google(req.model),
-        messages: aiMessages,
-        temperature: req.temperature,
-        maxTokens: req.maxTokens,
-        topP: req.topP,
-        frequencyPenalty: req.frequencyPenalty,
-        presencePenalty: req.presencePenalty,
-      });
-
-      for await (const part of result.fullStream) {
-        if (part.type === 'text-delta') {
-          yield { type: 'text-delta', textDelta: part.textDelta };
-        } else if (part.type === 'tool-call') {
-          yield { type: 'tool-call-start', toolCallId: part.toolCallId, toolName: part.toolName };
-          yield { type: 'tool-call-complete', toolCallId: part.toolCallId, toolName: part.toolName, args: part.args };
-        } else if (part.type === 'finish') {
-          yield { 
-            type: 'finish', 
-            usage: {
-              inputTokens: part.usage.promptTokens,
-              outputTokens: part.usage.completionTokens,
-              totalTokens: part.usage.totalTokens
-            },
-            finishReason: (part.finishReason as any) || 'stop' 
-          };
-        } else if (part.type === 'error') {
-          yield { type: 'error', error: this.mapError(part.error) };
-        }
-      }
-    } catch (err: any) {
-      yield { type: 'error', error: this.mapError(err) };
-    }
   }
 
-  private mapError(err: any): ProviderError {
-    const status = err?.statusCode || err?.status;
-    let type: ProviderError['type'] = 'unknown';
-    
-    if (status === 429) type = 'rate_limit';
-    else if (status === 401 || status === 403) type = 'auth_error';
-    else if (status === 408 || status === 504) type = 'timeout';
-    else if (status === 400 && err.message?.includes('content policy')) type = 'content_policy';
-    else if (status === 400 && err.message?.includes('maximum context')) type = 'context_exceeded';
-    else if (status >= 500) type = 'provider_outage';
-
-    return {
-      type,
-      message: err?.message || 'Unknown error occurred',
-      statusCode: status,
-      retryable: type === 'rate_limit' || type === 'timeout' || type === 'provider_outage',
-    };
+  async embed(input: string[], apiKey: string): Promise<number[][]> {
+    if (input.length === 0) return [];
+    const google = createGoogleGenerativeAI({ apiKey });
+    const { embeddings } = await embedMany({
+      model: google.textEmbeddingModel('text-embedding-004', { outputDimensionality: 384 }),
+      values: input,
+    });
+    return embeddings;
   }
 
   async healthCheck(apiKey: string): Promise<ProviderHealth> {
     try {
       const startTime = Date.now();
-      const req = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: 'hello' }] }]
-        })
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+        headers: { 'x-goog-api-key': apiKey },
+        signal: AbortSignal.timeout(10000),
       });
       const latencyMs = Date.now() - startTime;
-      
-      if (!req.ok) {
-        return { status: 'unhealthy', message: `HTTP ${req.status}`, checkedAt: new Date(), latencyMs };
+
+      if (!res.ok) {
+        return { status: 'unhealthy', message: `HTTP ${res.status}`, checkedAt: new Date(), latencyMs };
       }
       return { status: 'healthy', checkedAt: new Date(), latencyMs };
-    } catch (e: any) {
-      return { status: 'unhealthy', message: e.message, checkedAt: new Date() };
+    } catch (e) {
+      return {
+        status: 'unhealthy',
+        message: e instanceof Error ? e.message : 'Health check failed',
+        checkedAt: new Date(),
+      };
     }
   }
 
   estimateCost(usage: TokenUsage, modelKey: string): CostEstimate | null {
-    let inputPrice = 0;
-    let outputPrice = 0;
-    if (modelKey.includes('pro')) {
-      inputPrice = 1.25 / 1000000;
-      outputPrice = 5.00 / 1000000;
-    } else if (modelKey.includes('flash')) {
-      inputPrice = 0.075 / 1000000;
-      outputPrice = 0.30 / 1000000;
-    }
-    
-    const inputCost = usage.inputTokens * inputPrice;
-    const outputCost = usage.outputTokens * outputPrice;
-    
-    return {
-      inputCost,
-      outputCost,
-      totalCost: inputCost + outputCost,
-      currency: 'USD'
-    };
+    const match = GOOGLE_PRICING.find((p) => modelKey.includes(p.match));
+    if (!match) return null;
+    return calculateCostFromRates(usage, match.input, match.output);
   }
 }

@@ -1,4 +1,4 @@
-import { z, ZodSchema } from 'zod';
+import { z } from 'zod';
 
 /**
  * The scope of permissions granted to a tool.
@@ -11,21 +11,24 @@ export type PermissionScope = 'read_only' | 'network' | 'execute' | 'filesystem'
  */
 export interface ToolExecutionContext {
   userId: string;
+  workspaceId?: string;
+  projectId?: string;
   sessionId?: string;
+  messageId?: string;
   remainingBudget: { turns: number; tokens: number; wallClockMs: number };
   timeout: number;
   callerRole: string;
   allowedTools: string[];
+  abortSignal?: AbortSignal;
 }
 
 /**
  * Definition of a tool that can be executed by the AI or user.
  */
-export interface Tool<TInput = any, TOutput = unknown> {
+export interface Tool<TInput = Record<string, unknown>, TOutput = unknown> {
   name: string;
   description: string;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  inputSchema: z.ZodType<any, any, any>;
+  inputSchema: z.ZodType<TInput, z.ZodTypeDef, unknown>;
   permissionScope: PermissionScope;
   execute(input: TInput, ctx: ToolExecutionContext): Promise<TOutput>;
 }

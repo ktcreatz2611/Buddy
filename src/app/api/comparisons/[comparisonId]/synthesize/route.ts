@@ -1,83 +1,99 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { comparisons, comparisonResponses, models, providers } from '@/lib/db/schema';
+import { comparisonResponses, credentials, models } from '@/lib/db/schema';
 import { comparisonQueue } from '@/lib/worker/queues';
-import { eq } from 'drizzle-orm';
-import { auth } from '@/lib/auth';
+import { and, eq } from 'drizzle-orm';
+import { z } from 'zod';
+import { isValidUuid, parseJson, requireAuth, requireComparisonAccess } from '@/lib/api/auth-guard';
+import { checkBudget } from '@/lib/usage/budget';
+
+const synthesizeSchema = z.object({
+  modelId: z.string().min(1),
+});
 
 export async function POST(
   req: Request,
-  { params }: { params: Promise<{ comparisonId: string }> }
+  { params }: { params: Promise<{ comparisonId: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user) return new NextResponse('Unauthorized', { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
   const { comparisonId } = await params;
-  const body = await req.json();
-  const { modelId, credentialId } = body;
+  const access = await requireComparisonAccess(comparisonId, authResult.userId);
+  if ('response' in access) return access.response;
 
-  if (!modelId) {
-    return new NextResponse('Missing modelId', { status: 400 });
-  }
+  const parsed = await parseJson(req, synthesizeSchema);
+  if ('response' in parsed) return parsed.response;
 
-  const comparison = await db.query.comparisons.findFirst({
-    where: eq(comparisons.id, comparisonId),
-    with: {
-      responses: true,
-    },
-  });
+  const workspaceId = access.workspaceId;
 
-  if (!comparison) return new NextResponse('Not found', { status: 404 });
+  try {
+    const budgetCheck = await checkBudget(workspaceId);
+    if (!budgetCheck.allowed) {
+      return NextResponse.json({ error: budgetCheck.reason || 'Workspace budget exceeded' }, { status: 429 });
+    }
 
-  const completedResponses = comparison.responses.filter(r => r.status === 'complete');
-  
-  if (completedResponses.length === 0) {
-    return new NextResponse('No completed responses to synthesize', { status: 400 });
-  }
+    const completedResponses = access.comparison.responses.filter((r) => r.status === 'complete');
+    if (completedResponses.length === 0) {
+      return NextResponse.json({ error: 'No completed responses to synthesize' }, { status: 400 });
+    }
 
-  const model = await db.query.models.findFirst({
-    where: eq(models.modelId, modelId)
-  });
+    const requestedModel = parsed.data.modelId;
+    const model = isValidUuid(requestedModel)
+      ? await db.query.models.findFirst({ where: eq(models.id, requestedModel), with: { provider: true } })
+      : await db.query.models.findFirst({ where: eq(models.modelId, requestedModel), with: { provider: true } });
 
-  if (!model) return new NextResponse('Model not found', { status: 404 });
+    if (!model || !model.provider) {
+      return NextResponse.json({ error: 'Model not found' }, { status: 404 });
+    }
 
-  const cred = await db.query.credentials.findFirst({
-    where: (c, { eq }) => eq(c.providerId, model.providerId)
-  });
-  
-  if (!cred) return new NextResponse('Credential not found', { status: 400 });
+    const cred = await db.query.credentials.findFirst({
+      where: and(
+        eq(credentials.workspaceId, workspaceId),
+        eq(credentials.providerId, model.provider.id),
+      ),
+    });
+    if (!cred) {
+      return NextResponse.json({ error: 'Credential not found for this workspace' }, { status: 400 });
+    }
 
-  const synthesisPrompt = `You've been given multiple AI responses to the same question: "${comparison.prompt}"
+    const synthesisPrompt = `You have been given multiple AI responses to the same question: "${access.comparison.prompt}"
 
 Here are the responses:
 ${completedResponses.map((r, i) => `--- Response ${i + 1} (${r.modelName}) ---\n${r.content}\n`).join('\n')}
 
-Please analyze their strengths and differences, then provide a synthesized answer that combines the best parts of all responses.`;
+Please analyze their strengths and differences, reconcile contradictions, and provide a comprehensive synthesized answer combining the best parts of all responses.`;
 
-  const provider = await db.query.providers.findFirst({
-    where: (p, { eq }) => eq(p.id, model.providerId)
-  });
+    const [synthesisResponse] = await db
+      .insert(comparisonResponses)
+      .values({
+        comparisonId,
+        modelId: model.id,
+        providerId: model.provider.type,
+        modelKey: model.modelId,
+        modelName: `${model.name} (Synthesis)`,
+      })
+      .returning();
 
-  if (!provider) return new NextResponse('Provider not found', { status: 404 });
+    await comparisonQueue.add(
+      'generate',
+      {
+        comparisonResponseId: synthesisResponse.id,
+        comparisonId,
+        workspaceId,
+        userId: authResult.userId,
+        providerId: model.provider.type,
+        modelId: model.id,
+        modelKey: model.modelId,
+        credentialId: cred.id,
+        prompt: synthesisPrompt,
+      },
+      { jobId: synthesisResponse.id },
+    );
 
-  // Create a synthesis response in the comparisons table
-  const [synthesisResponse] = await db.insert(comparisonResponses)
-    .values({
-      comparisonId,
-      providerId: provider.type,
-      modelKey: model.modelId,
-      modelName: `${model.name} (Synthesis)`,
-    })
-    .returning();
-
-  await comparisonQueue.add('generate', {
-    comparisonResponseId: synthesisResponse.id,
-    comparisonId,
-    providerId: provider.type,
-    modelKey: model.modelId,
-    credentialId: cred.id,
-    prompt: synthesisPrompt,
-  });
-
-  return NextResponse.json({ id: synthesisResponse.id });
+    return NextResponse.json({ id: synthesisResponse.id }, { status: 201 });
+  } catch (error) {
+    console.error('Error creating synthesis:', error);
+    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+  }
 }

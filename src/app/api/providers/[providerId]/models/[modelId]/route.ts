@@ -1,24 +1,41 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { models } from '@/lib/db/schema';
-import { auth } from '@/lib/auth';
-import { eq, and } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
+import { z } from 'zod';
+import { isValidUuid, parseJson, requireAuth } from '@/lib/api/auth-guard';
+
+const patchModelSchema = z.object({
+  name: z.string().trim().min(1).max(200).optional(),
+  isEnabled: z.boolean().optional(),
+  capabilities: z.record(z.unknown()).optional(),
+  maxContextTokens: z.number().int().positive().optional(),
+  maxOutputTokens: z.number().int().positive().optional(),
+  pricing: z
+    .object({
+      inputPricePerMToken: z.union([z.string(), z.number()]).optional(),
+      outputPricePerMToken: z.union([z.string(), z.number()]).optional(),
+    })
+    .optional(),
+});
 
 export async function PATCH(
   request: Request,
-  { params }: { params: Promise<{ providerId: string; modelId: string }> }
+  { params }: { params: Promise<{ providerId: string; modelId: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
+
+  const { providerId, modelId } = await params;
+  if (!isValidUuid(providerId) || !isValidUuid(modelId)) {
+    return NextResponse.json({ error: 'Invalid providerId or modelId' }, { status: 400 });
   }
 
-  const { modelId } = await params;
+  const parsed = await parseJson(request, patchModelSchema);
+  if ('response' in parsed) return parsed.response;
 
   try {
-    const body = await request.json();
-    const { name, isEnabled, pricing, capabilities, maxContextTokens, maxOutputTokens } = body;
-
+    const { name, isEnabled, pricing, capabilities, maxContextTokens, maxOutputTokens } = parsed.data;
     const updates: Partial<typeof models.$inferInsert> = { updatedAt: new Date() };
 
     if (name !== undefined) updates.name = name;
@@ -26,13 +43,17 @@ export async function PATCH(
     if (capabilities !== undefined) updates.capabilities = capabilities;
     if (maxContextTokens !== undefined) updates.maxContextTokens = maxContextTokens;
     if (maxOutputTokens !== undefined) updates.maxOutputTokens = maxOutputTokens;
-    if (pricing?.inputPricePerMToken !== undefined) updates.inputPricePerMToken = pricing.inputPricePerMToken;
-    if (pricing?.outputPricePerMToken !== undefined) updates.outputPricePerMToken = pricing.outputPricePerMToken;
+    if (pricing?.inputPricePerMToken !== undefined) {
+      updates.inputPricePerMToken = String(pricing.inputPricePerMToken);
+    }
+    if (pricing?.outputPricePerMToken !== undefined) {
+      updates.outputPricePerMToken = String(pricing.outputPricePerMToken);
+    }
 
     const [updated] = await db
       .update(models)
       .set(updates)
-      .where(eq(models.id, modelId))
+      .where(and(eq(models.id, modelId), eq(models.providerId, providerId)))
       .returning();
 
     if (!updated) {
@@ -48,20 +69,28 @@ export async function PATCH(
 
 export async function DELETE(
   request: Request,
-  { params }: { params: Promise<{ providerId: string; modelId: string }> }
+  { params }: { params: Promise<{ providerId: string; modelId: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
+
+  const { providerId, modelId } = await params;
+  if (!isValidUuid(providerId) || !isValidUuid(modelId)) {
+    return NextResponse.json({ error: 'Invalid providerId or modelId' }, { status: 400 });
   }
 
-  const { modelId } = await params;
-
   try {
-    await db.delete(models).where(eq(models.id, modelId));
+    const deleted = await db
+      .delete(models)
+      .where(and(eq(models.id, modelId), eq(models.providerId, providerId)))
+      .returning({ id: models.id });
+
+    if (deleted.length === 0) {
+      return NextResponse.json({ error: 'Model not found' }, { status: 404 });
+    }
     return new NextResponse(null, { status: 204 });
   } catch (error) {
     console.error('Error deleting model:', error);
-    return NextResponse.json({ error: 'Failed to delete model' }, { status: 500 });
+    return NextResponse.json({ error: 'Cannot delete model while referenced by existing records' }, { status: 409 });
   }
 }

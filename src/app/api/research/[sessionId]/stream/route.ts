@@ -1,48 +1,58 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
-import { redis } from '@/lib/redis';
+import { NextRequest } from 'next/server';
+import { db } from '@/lib/db';
+import { researchSessions } from '@/lib/db/schema/research';
+import { eq } from 'drizzle-orm';
+import { requireAuth, requireResearchAccess } from '@/lib/api/auth-guard';
+import { createRedisSseStream } from '@/lib/api/sse';
+
+const TERMINAL_STATUSES = new Set(['complete', 'cancelled', 'error']);
 
 export async function GET(
   req: NextRequest,
-  { params }: { params: Promise<{ sessionId: string }> }
+  { params }: { params: Promise<{ sessionId: string }> },
 ) {
-  const session = await auth();
-  if (!session) return new NextResponse('Unauthorized', { status: 401 });
+  const authRes = await requireAuth();
+  if ('response' in authRes) return authRes.response;
 
   const { sessionId } = await params;
-  const channel = `research:progress:${sessionId}`;
+  const access = await requireResearchAccess(sessionId, authRes.userId);
+  if ('response' in access) return access.response;
 
-  const stream = new ReadableStream({
-    async start(controller) {
-      const subscriber = redis.duplicate();
+  return createRedisSseStream({
+    request: req,
+    channel: `research:progress:${sessionId}`,
+    onSubscribed: async (send) => {
+      const current = await db.query.researchSessions.findFirst({
+        where: eq(researchSessions.id, sessionId),
+      });
+      if (!current) {
+        send({ type: 'error', error: 'Research session not found' });
+        return false;
+      }
 
-      subscriber.on('message', (ch: string, message: string) => {
-        if (ch !== channel) return;
-        controller.enqueue(`data: ${message}\n\n`);
-        try {
-          const data = JSON.parse(message);
-          if (data.type === 'done' || data.status === 'complete' || data.status === 'cancelled' || data.status === 'error') {
-            subscriber.unsubscribe();
-            subscriber.quit();
-            controller.close();
-          }
-        } catch (_e) { /* ignore parse errors */ }
+      send({
+        type: 'status',
+        status: current.status,
+        turnCount: current.turnCount ?? 0,
+        totalTokensUsed: current.totalTokensUsed ?? 0,
+        totalCostEstimate: current.totalCostEstimate ?? '0',
       });
 
-      await subscriber.subscribe(channel);
+      if (TERMINAL_STATUSES.has(current.status)) {
+        send({ type: 'done', status: current.status });
+        return false;
+      }
 
-      req.signal.addEventListener('abort', () => {
-        subscriber.unsubscribe();
-        subscriber.quit();
-      });
-    }
-  });
-
-  return new NextResponse(stream, {
-    headers: {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
-      'Connection': 'keep-alive',
+      return true;
+    },
+    onMessage: (eventData, send, close) => {
+      send(eventData);
+      if (eventData && typeof eventData === 'object') {
+        const evt = eventData as { type?: string; status?: string };
+        if (evt.type === 'done' || (evt.status && TERMINAL_STATUSES.has(evt.status))) {
+          close();
+        }
+      }
     },
   });
 }

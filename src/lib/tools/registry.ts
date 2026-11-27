@@ -1,70 +1,57 @@
 import { Tool, PermissionScope } from './types';
 
+const ROLE_ALLOWED_SCOPES: Record<string, Set<PermissionScope>> = {
+  admin: new Set(['read_only', 'network', 'filesystem']),
+  owner: new Set(['read_only', 'network', 'filesystem']),
+  user: new Set(['read_only', 'network']),
+  member: new Set(['read_only', 'network']),
+  investigator: new Set(['read_only', 'network']),
+  analyst: new Set(['read_only', 'network']),
+};
+
+const globalForTools = globalThis as unknown as {
+  registeredTools?: Map<string, Tool<never, unknown>>;
+};
+
 /**
  * Registry for managing available tools in the workspace.
- * Follows a singleton pattern.
  */
 class ToolRegistry {
-  private tools = new Map<string, Tool>();
-
-  /**
-   * Register a new tool.
-   * @param tool The tool to register.
-   */
-  register(tool: Tool): void {
-    if (this.tools.has(tool.name)) {
-      console.warn(`Tool ${tool.name} is already registered. Overwriting.`);
+  private get tools(): Map<string, Tool<never, unknown>> {
+    if (!globalForTools.registeredTools) {
+      globalForTools.registeredTools = new Map();
     }
-    this.tools.set(tool.name, tool);
+    return globalForTools.registeredTools;
   }
 
-  /**
-   * Get a tool by its name.
-   * @param name The name of the tool.
-   * @returns The tool if found, otherwise undefined.
-   */
-  get(name: string): Tool | undefined {
-    return this.tools.get(name);
+  register<TInput, TOutput>(tool: Tool<TInput, TOutput>): void {
+    this.tools.set(tool.name, tool as unknown as Tool<never, unknown>);
   }
 
-  /**
-   * Check if a tool exists.
-   * @param name The name of the tool.
-   * @returns True if the tool exists, otherwise false.
-   */
+  get(name: string): Tool<unknown, unknown> | undefined {
+    return this.tools.get(name) as unknown as Tool<unknown, unknown> | undefined;
+  }
+
   has(name: string): boolean {
     return this.tools.has(name);
   }
 
-  /**
-   * List all registered tools.
-   * @returns An array of all tools.
-   */
-  list(): Tool[] {
-    return Array.from(this.tools.values());
+  list(): Tool<unknown, unknown>[] {
+    return Array.from(this.tools.values()) as unknown as Tool<unknown, unknown>[];
   }
 
-  /**
-   * List tools by a specific permission scope.
-   * @param scope The permission scope to filter by.
-   * @returns An array of tools matching the scope.
-   */
-  listByScope(scope: PermissionScope): Tool[] {
-    return this.list().filter(tool => tool.permissionScope === scope);
+  listByScope(scope: PermissionScope): Tool<unknown, unknown>[] {
+    return this.list().filter((tool) => tool.permissionScope === scope);
   }
 
-  /**
-   * Get tools allowed for a specific role.
-   * @param role The role of the caller.
-   * @param allowlist Specific tools explicitly allowed.
-   * @returns Array of allowed tools.
-   */
-  getForRole(role: string, allowlist: string[]): Tool[] {
-    // In a real implementation, you'd check role-based permissions.
-    // For now, we intersect the allowlist with registered tools.
-    return allowlist
-      .map(name => this.get(name))
-      .filter((tool): tool is Tool => tool !== undefined);
+  getForRole(role: string, allowlist: string[]): Tool<unknown, unknown>[] {
+    const allowedScopes = ROLE_ALLOWED_SCOPES[role] ?? ROLE_ALLOWED_SCOPES.user;
+    const allowAll = allowlist.includes('*');
+    const candidates = allowAll
+      ? this.list()
+      : allowlist.map((name) => this.get(name)).filter((t): t is Tool<unknown, unknown> => t !== undefined);
+
+    return candidates.filter((tool) => allowedScopes.has(tool.permissionScope));
   }
 }
 

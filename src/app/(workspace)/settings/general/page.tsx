@@ -1,4 +1,5 @@
 import * as React from "react"
+import { redirect } from "next/navigation"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { auth } from "@/lib/auth"
 import { SignOutButton } from "./sign-out-button"
@@ -7,10 +8,15 @@ export default async function GeneralSettingsPage() {
   let session = null
   try {
     session = await auth()
-  } catch (e) {
-    console.error("Caught JWTSessionError:", e)
+  } catch {
+    session = null
   }
-  const profile = session?.user
+
+  if (!session?.user?.id) {
+    redirect("/login")
+  }
+
+  const profile = session.user
 
   return (
     <div className="space-y-8">
@@ -19,31 +25,35 @@ export default async function GeneralSettingsPage() {
         <p className="text-sm text-zinc-400 mt-1">Manage your account and preferences.</p>
       </div>
 
-      {/* Profile Info */}
       <Card className="bg-zinc-900/50 border-zinc-800">
         <CardHeader>
           <CardTitle>Profile</CardTitle>
-          <CardDescription>Your account information.</CardDescription>
+          <CardDescription>Your authenticated account details.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-3">
             <div>
-              <label className="text-xs font-medium text-zinc-500 uppercase tracking-wider">Name</label>
-              <p className="text-sm text-zinc-200 mt-1">{profile?.name || '—'}</p>
+              <span className="text-xs font-medium text-zinc-500 uppercase tracking-wider block">
+                Name
+              </span>
+              <p className="text-sm text-zinc-200 mt-1">{profile.name || "—"}</p>
             </div>
             <div>
-              <label className="text-xs font-medium text-zinc-500 uppercase tracking-wider">Username</label>
-              <p className="text-sm text-zinc-200 mt-1">{(profile as any)?.username || '—'}</p>
+              <span className="text-xs font-medium text-zinc-500 uppercase tracking-wider block">
+                Email
+              </span>
+              <p className="text-sm text-zinc-200 mt-1">{profile.email || "—"}</p>
             </div>
             <div>
-              <label className="text-xs font-medium text-zinc-500 uppercase tracking-wider">Email</label>
-              <p className="text-sm text-zinc-200 mt-1">{profile?.email || '—'}</p>
+              <span className="text-xs font-medium text-zinc-500 uppercase tracking-wider block">
+                User ID
+              </span>
+              <p className="text-xs font-mono text-zinc-400 mt-1">{profile.id}</p>
             </div>
           </div>
         </CardContent>
       </Card>
 
-      {/* Danger Zone */}
       <Card className="bg-zinc-900/50 border-red-900/50">
         <CardHeader>
           <CardTitle className="text-red-400">Sign Out</CardTitle>

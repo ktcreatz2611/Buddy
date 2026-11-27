@@ -1,15 +1,19 @@
 import { NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
 import { db } from '@/lib/db';
-import { workspaces, workspaceMembers } from '@/lib/db/schema';
+import { workspaces, workspaceMembers, projects } from '@/lib/db/schema';
 import { eq } from 'drizzle-orm';
 import { randomUUID } from 'crypto';
+import { z } from 'zod';
+import { parseJson, requireAuth } from '@/lib/api/auth-guard';
 
-export async function GET(req: Request) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+const createWorkspaceSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  description: z.string().trim().max(500).optional(),
+});
+
+export async function GET() {
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
   try {
     const userWorkspaces = await db
@@ -23,44 +27,55 @@ export async function GET(req: Request) {
       })
       .from(workspaces)
       .innerJoin(workspaceMembers, eq(workspaces.id, workspaceMembers.workspaceId))
-      .where(eq(workspaceMembers.userId, session.user.id));
+      .where(eq(workspaceMembers.userId, authResult.userId));
 
     return NextResponse.json({ data: userWorkspaces });
   } catch (error) {
+    console.error('Error listing workspaces:', error);
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }
 
 export async function POST(req: Request) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
+
+  const parsed = await parseJson(req, createWorkspaceSchema);
+  if ('response' in parsed) return parsed.response;
 
   try {
-    const body = await req.json();
-    const { name, description } = body;
+    const { name, description } = parsed.data;
+    const baseSlug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '') || 'ws';
+    const slug = `${baseSlug}-${randomUUID().slice(0, 6)}`;
 
-    if (!name) {
-      return NextResponse.json({ error: 'Name is required' }, { status: 400 });
-    }
+    const newWorkspace = await db.transaction(async (tx) => {
+      const [ws] = await tx
+        .insert(workspaces)
+        .values({
+          name,
+          slug,
+          description: description || null,
+        })
+        .returning();
 
-    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '') || randomUUID();
+      await tx.insert(workspaceMembers).values({
+        workspaceId: ws.id,
+        userId: authResult.userId,
+        role: 'owner',
+      });
 
-    const [newWorkspace] = await db.insert(workspaces).values({
-      name,
-      slug,
-      description: description || null,
-    }).returning();
+      await tx.insert(projects).values({
+        workspaceId: ws.id,
+        name: 'General',
+        description: 'Default project',
+      });
 
-    await db.insert(workspaceMembers).values({
-      workspaceId: newWorkspace.id,
-      userId: session.user.id,
-      role: 'owner',
+      return ws;
     });
 
-    return NextResponse.json({ data: newWorkspace });
+    return NextResponse.json({ data: newWorkspace }, { status: 201 });
   } catch (error) {
+    console.error('Error creating workspace:', error);
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }

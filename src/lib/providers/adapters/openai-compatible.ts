@@ -1,15 +1,14 @@
 import { createOpenAI } from '@ai-sdk/openai';
-import { streamText } from 'ai';
-import type { 
-  ProviderAdapter, 
-  ProviderCapabilities, 
-  NormalizedChatRequest, 
-  NormalizedStreamEvent, 
-  ProviderHealth, 
-  CostEstimate, 
-  TokenUsage,
-  ProviderError
+import type {
+  ProviderAdapter,
+  ProviderCapabilities,
+  NormalizedChatRequest,
+  NormalizedStreamEvent,
+  ProviderHealth,
+  CostEstimate,
 } from '../types';
+import { streamLanguageModel } from './base';
+import { validateProviderBaseUrl } from '@/lib/tools/ssrf-guard';
 
 export class OpenAICompatibleAdapter implements ProviderAdapter {
   readonly id: string;
@@ -17,7 +16,7 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
   private readonly baseUrl: string;
   private readonly defaultHeaders?: Record<string, string>;
 
-  constructor(config: { id: string, name: string, baseUrl: string, defaultHeaders?: Record<string, string> }) {
+  constructor(config: { id: string; name: string; baseUrl: string; defaultHeaders?: Record<string, string> }) {
     this.id = config.id;
     this.name = config.name;
     this.baseUrl = config.baseUrl;
@@ -25,117 +24,104 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
   }
 
   async getCapabilities(modelKey: string): Promise<ProviderCapabilities> {
+    const lower = modelKey.toLowerCase();
+    const isVision = lower.includes('vision') || lower.includes('gpt-4o') || lower.includes('gemini');
+    const isReasoner = lower.includes('reasoner') || lower.includes('r1');
     return {
       chat: true,
       streaming: true,
-      vision: false, // Conservative default
+      vision: isVision,
       fileInput: false,
-      toolCalling: false, // Conservative default
-      embeddings: false, // Conservative default
-      maxContextTokens: 128000, // Conservative default
-      maxOutputTokens: 4096, // Conservative default
-      modalities: ['text'],
-      executionContext: 'server'
+      toolCalling: !isReasoner,
+      embeddings: false,
+      maxContextTokens: 128000,
+      maxOutputTokens: 8192,
+      modalities: isVision ? ['text', 'image'] : ['text'],
+      executionContext: 'server',
     };
   }
 
   async *chatStream(req: NormalizedChatRequest, apiKey: string): AsyncIterable<NormalizedStreamEvent> {
-    const openai = createOpenAI({ 
-      apiKey, 
-      baseURL: this.baseUrl,
-      headers: this.defaultHeaders
-    });
-    
-    // Map messages
-    const aiMessages: any[] = req.messages.map(msg => {
-      const textContent = msg.content
-        .filter(c => c.type === 'text')
-        .map(c => (c as any).text)
-        .join('\n');
-        
-      return {
-        role: msg.role,
-        content: textContent,
+    if (!this.baseUrl) {
+      yield {
+        type: 'error',
+        error: {
+          type: 'unknown',
+          message: `No baseUrl configured for provider '${this.name}'`,
+          retryable: false,
+        },
       };
+      return;
+    }
+
+    const urlCheck = await validateProviderBaseUrl(this.baseUrl, this.id);
+    if (!urlCheck.allowed) {
+      yield {
+        type: 'error',
+        error: {
+          type: 'auth_error',
+          message: `Blocked provider baseUrl: ${urlCheck.reason}`,
+          retryable: false,
+        },
+      };
+      return;
+    }
+
+    const openai = createOpenAI({
+      apiKey,
+      baseURL: this.baseUrl,
+      headers: this.defaultHeaders,
+      compatibility: 'compatible',
     });
 
-    try {
-      const result = streamText({
-        model: openai(req.model),
-        messages: aiMessages,
-        temperature: req.temperature,
-        maxTokens: req.maxTokens,
-        topP: req.topP,
-        frequencyPenalty: req.frequencyPenalty,
-        presencePenalty: req.presencePenalty,
-      });
+    const capabilities = await this.getCapabilities(req.model);
 
-      for await (const part of result.fullStream) {
-        if (part.type === 'text-delta') {
-          yield { type: 'text-delta', textDelta: part.textDelta };
-        } else if (part.type === 'tool-call') {
-          yield { type: 'tool-call-start', toolCallId: part.toolCallId, toolName: part.toolName };
-          yield { type: 'tool-call-complete', toolCallId: part.toolCallId, toolName: part.toolName, args: part.args };
-        } else if (part.type === 'finish') {
-          yield { 
-            type: 'finish', 
-            usage: {
-              inputTokens: part.usage.promptTokens,
-              outputTokens: part.usage.completionTokens,
-              totalTokens: part.usage.totalTokens
-            },
-            finishReason: (part.finishReason as any) || 'stop' 
-          };
-        } else if (part.type === 'error') {
-          yield { type: 'error', error: this.mapError(part.error) };
-        }
-      }
-    } catch (err: any) {
-      yield { type: 'error', error: this.mapError(err) };
-    }
-  }
-
-  private mapError(err: any): ProviderError {
-    const status = err?.statusCode || err?.status;
-    let type: ProviderError['type'] = 'unknown';
-    
-    if (status === 429) type = 'rate_limit';
-    else if (status === 401 || status === 403) type = 'auth_error';
-    else if (status === 408 || status === 504) type = 'timeout';
-    else if (status === 400 && err.message?.includes('content policy')) type = 'content_policy';
-    else if (status === 400 && err.message?.includes('maximum context')) type = 'context_exceeded';
-    else if (status >= 500) type = 'provider_outage';
-
-    return {
-      type,
-      message: err?.message || 'Unknown error occurred',
-      statusCode: status,
-      retryable: type === 'rate_limit' || type === 'timeout' || type === 'provider_outage',
-    };
+    yield* streamLanguageModel({
+      model: openai.chat(req.model),
+      req,
+      supportsStreaming: true,
+      supportsPenalties: true,
+      supportImages: capabilities.vision,
+    });
   }
 
   async healthCheck(apiKey: string): Promise<ProviderHealth> {
+    if (!this.baseUrl) {
+      return { status: 'unhealthy', message: 'Base URL not configured', checkedAt: new Date() };
+    }
+
+    const urlCheck = await validateProviderBaseUrl(this.baseUrl, this.id);
+    if (!urlCheck.allowed) {
+      return { status: 'unhealthy', message: urlCheck.reason || 'Blocked Base URL', checkedAt: new Date() };
+    }
+
     try {
       const startTime = Date.now();
-      const req = await fetch(`${this.baseUrl}/models`, {
-        headers: { 
+      const normalizedBase = this.baseUrl.replace(/\/+$/, '');
+      const res = await fetch(`${normalizedBase}/models`, {
+        headers: {
           Authorization: `Bearer ${apiKey}`,
-          ...this.defaultHeaders
-        }
+          ...this.defaultHeaders,
+        },
+        signal: AbortSignal.timeout(10000),
       });
       const latencyMs = Date.now() - startTime;
-      
-      if (!req.ok) {
-        return { status: 'unhealthy', message: `HTTP ${req.status}`, checkedAt: new Date(), latencyMs };
+
+      if (!res.ok) {
+        return { status: 'unhealthy', message: `HTTP ${res.status}`, checkedAt: new Date(), latencyMs };
       }
       return { status: 'healthy', checkedAt: new Date(), latencyMs };
-    } catch (e: any) {
-      return { status: 'unhealthy', message: e.message, checkedAt: new Date() };
+    } catch (e) {
+      return {
+        status: 'unhealthy',
+        message: e instanceof Error ? e.message : 'Health check failed',
+        checkedAt: new Date(),
+      };
     }
   }
 
-  estimateCost(usage: TokenUsage, modelKey: string): CostEstimate | null {
-    // Pricing varies too much by provider and model
+  estimateCost(): CostEstimate | null {
+    // DB model pricing is applied at the registry/worker layer via estimateCostForModel
     return null;
   }
 }

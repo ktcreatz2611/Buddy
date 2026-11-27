@@ -21,13 +21,21 @@ export type ContentBlock =
   | { type: 'image'; url: string; alt?: string }
   | { type: 'citation'; sourceId: string; excerpt: string; url?: string }
   | { type: 'tool_call'; toolCallId: string; name: string; args: Record<string, unknown> }
-  | { type: 'tool_result'; toolCallId: string; result: unknown; isError?: boolean };
+  | { type: 'tool_result'; toolCallId: string; toolName?: string; result: unknown; isError?: boolean };
 
 /** Normalized chat message */
 export interface NormalizedMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: ContentBlock[];
   name?: string;
+}
+
+/** Tool definition for function calling */
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  parameters: z.ZodTypeAny;
+  execute?: (args: Record<string, unknown>, options?: { abortSignal?: AbortSignal }) => Promise<unknown>;
 }
 
 /** Normalized chat request to a provider */
@@ -41,14 +49,8 @@ export interface NormalizedChatRequest {
   presencePenalty?: number;
   stop?: string[];
   tools?: ToolDefinition[];
+  maxSteps?: number;
   signal?: AbortSignal;
-}
-
-/** Tool definition for function calling */
-export interface ToolDefinition {
-  name: string;
-  description: string;
-  parameters: z.ZodTypeAny;
 }
 
 /** Normalized stream events emitted by adapters */
@@ -57,6 +59,7 @@ export type NormalizedStreamEvent =
   | { type: 'tool-call-start'; toolCallId: string; toolName: string }
   | { type: 'tool-call-delta'; toolCallId: string; argsDelta: string }
   | { type: 'tool-call-complete'; toolCallId: string; toolName: string; args: Record<string, unknown> }
+  | { type: 'tool-result'; toolCallId: string; toolName: string; result: unknown }
   | { type: 'finish'; usage: TokenUsage; finishReason: FinishReason }
   | { type: 'error'; error: ProviderError };
 
@@ -96,7 +99,7 @@ export interface ProviderError {
 
 /** The core provider adapter interface */
 export interface ProviderAdapter {
-  /** Unique adapter ID, e.g. 'openai', 'anthropic', 'openai_compatible:groq' */
+  /** Unique adapter ID, e.g. 'openai', 'anthropic', 'groq', 'custom' */
   readonly id: string;
   /** Human-readable name */
   readonly name: string;

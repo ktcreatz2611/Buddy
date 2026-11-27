@@ -1,4 +1,4 @@
-import { pgTable, uuid, text, jsonb, integer, numeric, timestamp, index, pgEnum } from 'drizzle-orm/pg-core';
+import { pgTable, uuid, jsonb, integer, numeric, timestamp, index, pgEnum } from 'drizzle-orm/pg-core';
 import { relations } from 'drizzle-orm';
 import { conversations } from './conversations';
 import { models, providers } from './providers';
@@ -11,7 +11,7 @@ export type MessageContentBlockType = 'text' | 'code' | 'image' | 'citation' | '
 
 export interface MessageContentBlock {
   type: MessageContentBlockType;
-  [key: string]: any;
+  [key: string]: unknown;
 }
 
 export type MessageContent = MessageContentBlock;

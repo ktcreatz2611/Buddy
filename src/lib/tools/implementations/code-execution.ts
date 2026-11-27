@@ -2,19 +2,19 @@ import { z } from 'zod';
 import { Tool } from '../types';
 
 const inputSchema = z.object({
-  language: z.string().describe('The programming language to execute (e.g., python, js)'),
-  code: z.string().describe('The source code to execute'),
+  language: z.string().min(1).max(32).describe('The programming language to execute (e.g., python, js)'),
+  code: z.string().min(1).max(50000).describe('The source code to execute'),
 });
 
 type Input = z.infer<typeof inputSchema>;
 
 /**
  * Code Execution Tool STUB.
- * This tool is a placeholder for a future secure code execution sandbox.
+ * Preserved as a non-executing stub until Phase 7 sandbox hardening is explicitly implemented.
  */
 export const codeExecutionTool: Tool<Input, never> = {
   name: 'code_execute',
-  description: 'Executes code in an isolated sandbox.',
+  description: 'Executes code in an isolated sandbox (not yet available).',
   permissionScope: 'execute',
   inputSchema,
   execute: async () => {

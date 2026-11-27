@@ -1,39 +1,46 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { comparisonResponses } from '@/lib/db/schema';
-import { eq } from 'drizzle-orm';
-import { auth } from '@/lib/auth';
-import { redis } from '@/lib/redis';
+import { and, eq } from 'drizzle-orm';
+import { isValidUuid, requireAuth, requireComparisonAccess } from '@/lib/api/auth-guard';
+import { createRedisSseStream } from '@/lib/api/sse';
 
 export async function GET(
   req: Request,
-  { params }: { params: Promise<{ comparisonId: string; responseId: string }> }
+  { params }: { params: Promise<{ comparisonId: string; responseId: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user) return new NextResponse('Unauthorized', { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
-  const { responseId } = await params;
+  const { comparisonId, responseId } = await params;
+  if (!isValidUuid(responseId)) {
+    return NextResponse.json({ error: 'Invalid responseId' }, { status: 400 });
+  }
 
-  const response = await db.query.comparisonResponses.findFirst({
-    where: eq(comparisonResponses.id, responseId),
-  });
+  const access = await requireComparisonAccess(comparisonId, authResult.userId);
+  if ('response' in access) return access.response;
 
-  if (!response) return new NextResponse('Not found', { status: 404 });
+  const exists = access.comparison.responses.some((r) => r.id === responseId);
+  if (!exists) {
+    return NextResponse.json({ error: 'Response not found' }, { status: 404 });
+  }
 
-  const stream = new ReadableStream({
-    async start(controller) {
-      const encoder = new TextEncoder();
+  return createRedisSseStream({
+    request: req,
+    channel: `comparison:response:${responseId}`,
+    onSubscribed: async (send) => {
+      const response = await db.query.comparisonResponses.findFirst({
+        where: and(
+          eq(comparisonResponses.id, responseId),
+          eq(comparisonResponses.comparisonId, comparisonId),
+        ),
+      });
+      if (!response) return false;
 
-      const send = (data: unknown) => {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
-      };
-
-      // Replay persisted content
       if (response.content) {
         send({ type: 'replay', text: response.content });
       }
 
-      // If already terminal, send final event and close
       if (response.status === 'complete' || response.status === 'error' || response.status === 'stopped') {
         send({
           type: response.status,
@@ -42,45 +49,19 @@ export async function GET(
           inputTokens: response.inputTokens,
           outputTokens: response.outputTokens,
           totalTokens: response.totalTokens,
-          estimatedCost: response.estimatedCost,
+          estimatedCost: response.estimatedCost != null ? Number(response.estimatedCost) : null,
         });
-        controller.close();
-        return;
+        return false;
       }
 
-      // Subscribe to live updates via Redis pub/sub
-      const channel = `comparison:response:${responseId}`;
-      const subscriber = redis.duplicate();
-      
-      subscriber.on('message', (ch: string, message: string) => {
-        if (ch !== channel) return;
-        try {
-          const data = JSON.parse(message);
-          send(data);
-          if (data.type === 'complete' || data.type === 'error') {
-            subscriber.unsubscribe(channel);
-            subscriber.quit();
-            controller.close();
-          }
-        } catch {
-          // ignore parse errors
-        }
-      });
-
-      await subscriber.subscribe(channel);
-
-      req.signal.addEventListener('abort', () => {
-        subscriber.unsubscribe(channel).catch(() => {});
-        subscriber.quit().catch(() => {});
-      });
+      return true;
     },
-  });
-
-  return new NextResponse(stream, {
-    headers: {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
+    onMessage: (eventData, send, close) => {
+      send(eventData);
+      const evt = eventData as { type?: string };
+      if (evt.type === 'complete' || evt.type === 'error' || evt.type === 'stopped') {
+        close();
+      }
     },
   });
 }

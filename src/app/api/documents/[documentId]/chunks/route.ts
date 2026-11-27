@@ -1,29 +1,32 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { documentChunks } from '@/lib/db/schema/documents';
-import { eq } from 'drizzle-orm';
-import { auth } from '@/lib/auth';
+import { asc, eq } from 'drizzle-orm';
+import { requireAuth, requireDocumentAccess } from '@/lib/api/auth-guard';
 
 export async function GET(
   req: NextRequest,
-  { params }: { params: Promise<{ documentId: string }> }
+  { params }: { params: Promise<{ documentId: string }> },
 ) {
-  try {
-    const session = await auth();
-    if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
-    const { documentId } = await params;
-    
+  const { documentId } = await params;
+  const access = await requireDocumentAccess(documentId, authResult.userId);
+  if ('response' in access) return access.response;
+
+  try {
     const chunks = await db.query.documentChunks.findMany({
       where: eq(documentChunks.documentId, documentId),
-      orderBy: (chunks, { asc }) => [asc(chunks.chunkIndex)],
+      orderBy: [asc(documentChunks.chunkIndex)],
       columns: {
-        embedding: false, // Exclude heavy embeddings
-      }
+        embedding: false,
+      },
     });
 
     return NextResponse.json({ chunks });
   } catch (error) {
+    console.error('Failed to get document chunks:', error);
     return NextResponse.json({ error: 'Failed to get chunks' }, { status: 500 });
   }
 }

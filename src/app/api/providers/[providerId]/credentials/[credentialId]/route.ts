@@ -1,33 +1,46 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { credentials } from '@/lib/db/schema';
-import { auth } from '@/lib/auth';
-import { eq, and } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
+import { z } from 'zod';
 import { encryptApiKey } from '@/lib/security/encryption';
+import { isValidUuid, parseJson, requireAuth, requireWorkspaceMember } from '@/lib/api/auth-guard';
+import { logAuditEvent } from '@/lib/usage/audit-logger';
+
+const updateCredentialSchema = z.object({
+  label: z.string().trim().min(1).max(100).optional(),
+  apiKey: z.string().trim().min(1).max(500).optional(),
+});
 
 export async function PATCH(
   request: Request,
-  { params }: { params: Promise<{ providerId: string; credentialId: string }> }
+  { params }: { params: Promise<{ providerId: string; credentialId: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
+
+  const { providerId, credentialId } = await params;
+  if (!isValidUuid(providerId) || !isValidUuid(credentialId)) {
+    return NextResponse.json({ error: 'Invalid ID' }, { status: 400 });
   }
 
-  const { credentialId } = await params;
+  const parsed = await parseJson(request, updateCredentialSchema);
+  if ('response' in parsed) return parsed.response;
 
   try {
-    const body = await request.json();
-    const { label, apiKey } = body;
+    const existing = await db.query.credentials.findFirst({
+      where: and(eq(credentials.id, credentialId), eq(credentials.providerId, providerId)),
+    });
+    if (!existing) {
+      return NextResponse.json({ error: 'Credential not found' }, { status: 404 });
+    }
+
+    const memberCheck = await requireWorkspaceMember(existing.workspaceId, authResult.userId);
+    if ('response' in memberCheck) return memberCheck.response;
+
     const updates: Partial<typeof credentials.$inferInsert> = { updatedAt: new Date() };
-
-    if (label !== undefined) {
-      updates.label = label;
-    }
-
-    if (apiKey) {
-      updates.encryptedApiKey = await encryptApiKey(apiKey);
-    }
+    if (parsed.data.label !== undefined) updates.label = parsed.data.label;
+    if (parsed.data.apiKey) updates.encryptedApiKey = encryptApiKey(parsed.data.apiKey);
 
     const [updated] = await db
       .update(credentials)
@@ -39,9 +52,13 @@ export async function PATCH(
         updatedAt: credentials.updatedAt,
       });
 
-    if (!updated) {
-      return NextResponse.json({ error: 'Credential not found' }, { status: 404 });
-    }
+    await logAuditEvent({
+      action: 'credential.update',
+      userId: authResult.userId,
+      workspaceId: existing.workspaceId,
+      resourceType: 'credential',
+      resourceId: credentialId,
+    });
 
     return NextResponse.json(updated);
   } catch (error) {
@@ -52,17 +69,37 @@ export async function PATCH(
 
 export async function DELETE(
   request: Request,
-  { params }: { params: Promise<{ providerId: string; credentialId: string }> }
+  { params }: { params: Promise<{ providerId: string; credentialId: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
+
+  const { providerId, credentialId } = await params;
+  if (!isValidUuid(providerId) || !isValidUuid(credentialId)) {
+    return NextResponse.json({ error: 'Invalid ID' }, { status: 400 });
   }
 
-  const { credentialId } = await params;
-
   try {
+    const existing = await db.query.credentials.findFirst({
+      where: and(eq(credentials.id, credentialId), eq(credentials.providerId, providerId)),
+    });
+    if (!existing) {
+      return NextResponse.json({ error: 'Credential not found' }, { status: 404 });
+    }
+
+    const memberCheck = await requireWorkspaceMember(existing.workspaceId, authResult.userId);
+    if ('response' in memberCheck) return memberCheck.response;
+
     await db.delete(credentials).where(eq(credentials.id, credentialId));
+
+    await logAuditEvent({
+      action: 'credential.delete',
+      userId: authResult.userId,
+      workspaceId: existing.workspaceId,
+      resourceType: 'credential',
+      resourceId: credentialId,
+    });
+
     return new NextResponse(null, { status: 204 });
   } catch (error) {
     console.error('Error deleting credential:', error);

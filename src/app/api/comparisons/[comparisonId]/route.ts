@@ -2,39 +2,38 @@ import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { comparisons } from '@/lib/db/schema';
 import { eq } from 'drizzle-orm';
-import { auth } from '@/lib/auth';
+import { requireAuth, requireComparisonAccess } from '@/lib/api/auth-guard';
 
 export async function GET(
   req: Request,
-  { params }: { params: Promise<{ comparisonId: string }> }
+  { params }: { params: Promise<{ comparisonId: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user) return new NextResponse('Unauthorized', { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
   const { comparisonId } = await params;
+  const access = await requireComparisonAccess(comparisonId, authResult.userId);
+  if ('response' in access) return access.response;
 
-  const comparison = await db.query.comparisons.findFirst({
-    where: eq(comparisons.id, comparisonId),
-    with: {
-      responses: true,
-    },
-  });
-
-  if (!comparison) return new NextResponse('Not found', { status: 404 });
-
-  return NextResponse.json(comparison);
+  return NextResponse.json(access.comparison);
 }
 
 export async function DELETE(
   req: Request,
-  { params }: { params: Promise<{ comparisonId: string }> }
+  { params }: { params: Promise<{ comparisonId: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user) return new NextResponse('Unauthorized', { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
   const { comparisonId } = await params;
+  const access = await requireComparisonAccess(comparisonId, authResult.userId);
+  if ('response' in access) return access.response;
 
-  await db.delete(comparisons).where(eq(comparisons.id, comparisonId));
-
-  return NextResponse.json({ success: true });
+  try {
+    await db.delete(comparisons).where(eq(comparisons.id, comparisonId));
+    return NextResponse.json({ success: true });
+  } catch (error) {
+    console.error('Error deleting comparison:', error);
+    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+  }
 }

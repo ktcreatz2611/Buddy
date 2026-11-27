@@ -1,55 +1,38 @@
 import { NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
 import { db } from '@/lib/db';
-import { messages, conversations, workspaceMembers, projects } from '@/lib/db/schema';
-import { eq, and } from 'drizzle-orm';
-
-async function checkMessageAccess(messageId: string, userId: string) {
-  const message = await db.query.messages.findFirst({
-    where: eq(messages.id, messageId),
-    with: {
-      conversation: {
-        with: { project: true }
-      }
-    }
-  });
-
-  if (!message) return null;
-
-  const member = await db.query.workspaceMembers.findFirst({
-    where: and(
-      eq(workspaceMembers.workspaceId, message.conversation.project.workspaceId),
-      eq(workspaceMembers.userId, userId)
-    ),
-  });
-
-  if (!member) return null;
-  return message;
-}
+import { messages } from '@/lib/db/schema';
+import { and, eq, isNull } from 'drizzle-orm';
+import { requireAuth, requireMessageAccess } from '@/lib/api/auth-guard';
 
 export async function GET(req: Request, { params }: { params: Promise<{ messageId: string }> }) {
-  const session = await auth();
-  if (!session?.user?.id) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
   const { messageId } = await params;
+  const access = await requireMessageAccess(messageId, authResult.userId);
+  if ('response' in access) return access.response;
 
   try {
-    const message = await checkMessageAccess(messageId, session.user.id);
-    if (!message) return NextResponse.json({ error: 'Not found or forbidden' }, { status: 404 });
-
     const siblings = await db.query.messages.findMany({
-      where: message.parentId 
-        ? eq(messages.parentId, message.parentId)
-        : (await import('drizzle-orm')).isNull(messages.parentId)
+      where: access.message.parentId
+        ? and(
+            eq(messages.conversationId, access.message.conversationId),
+            eq(messages.parentId, access.message.parentId),
+          )
+        : and(
+            eq(messages.conversationId, access.message.conversationId),
+            isNull(messages.parentId),
+          ),
     });
 
     return NextResponse.json({
       data: {
-        message,
+        message: access.message,
         siblings,
-      }
+      },
     });
   } catch (error) {
+    console.error('Error fetching message:', error);
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }

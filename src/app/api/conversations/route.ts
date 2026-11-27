@@ -1,94 +1,63 @@
 import { NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
 import { db } from '@/lib/db';
-import { conversations, projects, workspaceMembers } from '@/lib/db/schema';
-import { eq, and, desc } from 'drizzle-orm';
+import { conversations } from '@/lib/db/schema';
+import { eq, desc } from 'drizzle-orm';
+import { z } from 'zod';
+import { parseJson, requireAuth, requireProjectAccess } from '@/lib/api/auth-guard';
+
+const createConversationSchema = z.object({
+  projectId: z.string().uuid(),
+  title: z.string().trim().min(1).max(200).optional(),
+});
 
 export async function GET(req: Request) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
   const { searchParams } = new URL(req.url);
   const projectId = searchParams.get('projectId');
-
   if (!projectId) {
     return NextResponse.json({ error: 'projectId is required' }, { status: 400 });
   }
 
+  const access = await requireProjectAccess(projectId, authResult.userId);
+  if ('response' in access) return access.response;
+
   try {
-    const project = await db.query.projects.findFirst({
-      where: eq(projects.id, projectId),
-    });
-
-    if (!project) {
-      return NextResponse.json({ error: 'Project not found' }, { status: 404 });
-    }
-
-    const member = await db.query.workspaceMembers.findFirst({
-      where: and(
-        eq(workspaceMembers.workspaceId, project.workspaceId),
-        eq(workspaceMembers.userId, session.user.id)
-      ),
-    });
-
-    if (!member) {
-      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
-    }
-
     const projectConversations = await db.query.conversations.findMany({
       where: eq(conversations.projectId, projectId),
       orderBy: [desc(conversations.updatedAt)],
     });
-
     return NextResponse.json({ data: projectConversations });
   } catch (error) {
+    console.error('Error listing conversations:', error);
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }
 
 export async function POST(req: Request) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
+
+  const parsed = await parseJson(req, createConversationSchema);
+  if ('response' in parsed) return parsed.response;
+
+  const access = await requireProjectAccess(parsed.data.projectId, authResult.userId);
+  if ('response' in access) return access.response;
 
   try {
-    const body = await req.json();
-    const { projectId, title } = body;
+    const [newConversation] = await db
+      .insert(conversations)
+      .values({
+        projectId: parsed.data.projectId,
+        title: parsed.data.title || 'New Conversation',
+        activeLeafId: null,
+      })
+      .returning();
 
-    if (!projectId) {
-      return NextResponse.json({ error: 'projectId is required' }, { status: 400 });
-    }
-
-    const project = await db.query.projects.findFirst({
-      where: eq(projects.id, projectId),
-    });
-
-    if (!project) {
-      return NextResponse.json({ error: 'Project not found' }, { status: 404 });
-    }
-
-    const member = await db.query.workspaceMembers.findFirst({
-      where: and(
-        eq(workspaceMembers.workspaceId, project.workspaceId),
-        eq(workspaceMembers.userId, session.user.id)
-      ),
-    });
-
-    if (!member) {
-      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
-    }
-
-    const [newConversation] = await db.insert(conversations).values({
-      projectId,
-      title: title || 'New Conversation',
-      activeLeafId: null,
-    }).returning();
-
-    return NextResponse.json({ data: newConversation });
+    return NextResponse.json({ data: newConversation }, { status: 201 });
   } catch (error) {
+    console.error('Error creating conversation:', error);
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }

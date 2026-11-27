@@ -1,144 +1,75 @@
 import { NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
 import { db } from '@/lib/db';
-import { conversations, projects, workspaceMembers, messages } from '@/lib/db/schema';
-import { eq, and } from 'drizzle-orm';
+import { conversations } from '@/lib/db/schema';
+import { eq } from 'drizzle-orm';
+import { z } from 'zod';
+import { parseJson, requireAuth, requireConversationAccess } from '@/lib/api/auth-guard';
+import { getActiveBranchMessages } from '@/lib/chat/message-tree';
+
+const patchConversationSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+});
 
 export async function GET(req: Request, { params }: { params: Promise<{ conversationId: string }> }) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
   const { conversationId } = await params;
+  const access = await requireConversationAccess(conversationId, authResult.userId);
+  if ('response' in access) return access.response;
 
   try {
-    const conversation = await db.query.conversations.findFirst({
-      where: eq(conversations.id, conversationId),
-      with: {
-        project: true,
-      }
-    });
-
-    if (!conversation) {
-      return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    }
-
-    const member = await db.query.workspaceMembers.findFirst({
-      where: and(
-        eq(workspaceMembers.workspaceId, conversation.project.workspaceId),
-        eq(workspaceMembers.userId, session.user.id)
-      ),
-    });
-
-    if (!member) {
-      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
-    }
-
-    // Walk messages from activeLeafId to root
-    const allMessages = await db.query.messages.findMany({
-      where: eq(messages.conversationId, conversationId),
-    });
-
-    const messagesMap = new Map(allMessages.map(m => [m.id, m]));
-    const activeMessages = [];
-    
-    let currentId = conversation.activeLeafId;
-    while (currentId && messagesMap.has(currentId)) {
-      const msg = messagesMap.get(currentId)!;
-      activeMessages.push(msg);
-      currentId = msg.parentId;
-    }
-    
-    activeMessages.reverse();
-
+    const activeMessages = await getActiveBranchMessages(conversationId, access.conversation.activeLeafId);
     return NextResponse.json({
       data: {
-        ...conversation,
+        ...access.conversation,
         messages: activeMessages,
-      }
+      },
     });
   } catch (error) {
+    console.error('Error fetching conversation:', error);
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }
 
 export async function PATCH(req: Request, { params }: { params: Promise<{ conversationId: string }> }) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
   const { conversationId } = await params;
+  const access = await requireConversationAccess(conversationId, authResult.userId);
+  if ('response' in access) return access.response;
+
+  const parsed = await parseJson(req, patchConversationSchema);
+  if ('response' in parsed) return parsed.response;
 
   try {
-    const conversation = await db.query.conversations.findFirst({
-      where: eq(conversations.id, conversationId),
-      with: { project: true }
-    });
-
-    if (!conversation) {
-      return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    }
-
-    const member = await db.query.workspaceMembers.findFirst({
-      where: and(
-        eq(workspaceMembers.workspaceId, conversation.project.workspaceId),
-        eq(workspaceMembers.userId, session.user.id)
-      ),
-    });
-
-    if (!member) {
-      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
-    }
-
-    const body = await req.json();
-    const { title } = body;
-
-    const [updated] = await db.update(conversations)
-      .set({ title, updatedAt: new Date() })
+    const [updated] = await db
+      .update(conversations)
+      .set({ title: parsed.data.title, updatedAt: new Date() })
       .where(eq(conversations.id, conversationId))
       .returning();
 
     return NextResponse.json({ data: updated });
   } catch (error) {
+    console.error('Error updating conversation:', error);
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }
 
 export async function DELETE(req: Request, { params }: { params: Promise<{ conversationId: string }> }) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
   const { conversationId } = await params;
+  const access = await requireConversationAccess(conversationId, authResult.userId);
+  if ('response' in access) return access.response;
 
   try {
-    const conversation = await db.query.conversations.findFirst({
-      where: eq(conversations.id, conversationId),
-      with: { project: true }
-    });
-
-    if (!conversation) {
-      return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    }
-
-    const member = await db.query.workspaceMembers.findFirst({
-      where: and(
-        eq(workspaceMembers.workspaceId, conversation.project.workspaceId),
-        eq(workspaceMembers.userId, session.user.id)
-      ),
-    });
-
-    if (!member) {
-      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
-    }
-
     await db.delete(conversations).where(eq(conversations.id, conversationId));
-
     return NextResponse.json({ data: { success: true } });
   } catch (error) {
+    console.error('Error deleting conversation:', error);
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }
 }

@@ -1,35 +1,37 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { providers, credentials } from '@/lib/db/schema';
-import { auth } from '@/lib/auth';
 import { eq, and } from 'drizzle-orm';
+import { z } from 'zod';
 import { decryptApiKey } from '@/lib/security/encryption';
-import { providerRegistry } from '@/lib/providers';
+import { resolveProviderAdapter } from '@/lib/providers';
+import '@/lib/providers';
+import { isValidUuid, parseJson, requireAuth, requireWorkspaceMember } from '@/lib/api/auth-guard';
+
+const healthSchema = z.object({
+  workspaceId: z.string().uuid(),
+});
 
 export async function POST(
   request: Request,
-  { params }: { params: Promise<{ providerId: string }> }
+  { params }: { params: Promise<{ providerId: string }> },
 ) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const authResult = await requireAuth();
+  if ('response' in authResult) return authResult.response;
 
   const { providerId } = await params;
+  if (!isValidUuid(providerId)) {
+    return NextResponse.json({ error: 'Invalid providerId' }, { status: 400 });
+  }
+
+  const parsed = await parseJson(request, healthSchema);
+  if ('response' in parsed) return parsed.response;
+
+  const memberCheck = await requireWorkspaceMember(parsed.data.workspaceId, authResult.userId);
+  if ('response' in memberCheck) return memberCheck.response;
 
   try {
-    const body = await request.json();
-    const { workspaceId } = body;
-
-    if (!workspaceId) {
-      return NextResponse.json({ error: 'workspaceId is required' }, { status: 400 });
-    }
-
-    const [provider] = await db
-      .select()
-      .from(providers)
-      .where(eq(providers.id, providerId));
-
+    const [provider] = await db.select().from(providers).where(eq(providers.id, providerId));
     if (!provider) {
       return NextResponse.json({ error: 'Provider not found' }, { status: 404 });
     }
@@ -40,8 +42,8 @@ export async function POST(
       .where(
         and(
           eq(credentials.providerId, providerId),
-          eq(credentials.workspaceId, workspaceId)
-        )
+          eq(credentials.workspaceId, parsed.data.workspaceId),
+        ),
       )
       .limit(1);
 
@@ -49,13 +51,8 @@ export async function POST(
       return NextResponse.json({ error: 'No credentials found for this provider in this workspace' }, { status: 404 });
     }
 
-    const apiKey = await decryptApiKey(credential.encryptedApiKey);
-    const providerService = providerRegistry.get(provider.type);
-    
-    if (!providerService || !providerService.healthCheck) {
-      return NextResponse.json({ error: 'Health check not supported for this provider type' }, { status: 400 });
-    }
-
+    const apiKey = decryptApiKey(credential.encryptedApiKey);
+    const providerService = resolveProviderAdapter(provider);
     const result = await providerService.healthCheck(apiKey);
     return NextResponse.json(result);
   } catch (error) {

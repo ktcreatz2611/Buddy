@@ -1,58 +1,81 @@
 "use client"
 
 import * as React from "react"
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card"
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  CardDescription,
+} from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
-import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Progress } from "@/components/ui/progress"
-import { ScrollArea } from "@/components/ui/scroll-area"
-import { ChevronDown, ChevronUp, Cpu, Loader2 } from "lucide-react"
-import { cn } from "@/lib/utils"
+import { ChevronDown, ChevronUp, Cpu, Loader2, AlertCircle } from "lucide-react"
+import { useWorkspace } from "@/components/providers/workspace-provider"
 
-interface TokenSection {
+interface ContextSection {
   name: string
   tokens: number
   content: string
-  color: string
 }
 
+const SECTION_COLORS = [
+  "bg-blue-500",
+  "bg-purple-500",
+  "bg-amber-500",
+  "bg-emerald-500",
+  "bg-indigo-500",
+  "bg-zinc-300",
+]
+
 export function ContextPreview() {
+  const { conversations, activeWorkspaceId, activeProjectId } = useWorkspace()
   const [conversationId, setConversationId] = React.useState("")
   const [testMessage, setTestMessage] = React.useState("")
   const [isLoading, setIsLoading] = React.useState(false)
+  const [error, setError] = React.useState<string | null>(null)
   const [results, setResults] = React.useState<{
-    sections: TokenSection[]
+    sections: ContextSection[]
     totalTokens: number
     maxTokens: number
   } | null>(null)
-  
   const [expandedSection, setExpandedSection] = React.useState<string | null>(null)
 
   const handlePreview = async () => {
+    if (!testMessage.trim() || isLoading) return
     setIsLoading(true)
-    
-    // Mock simulation of generating context
-    setTimeout(() => {
-      const mockSections: TokenSection[] = [
-        { name: "System Prompt", tokens: 850, content: "You are Buddy, a helpful AI assistant...", color: "bg-blue-500" },
-        { name: "Memories", tokens: 320, content: "User prefers TypeScript.\nProject uses Next.js 15...", color: "bg-purple-500" },
-        { name: "Conversation Summary", tokens: 0, content: "", color: "bg-yellow-500" },
-        { name: "RAG Results", tokens: 1240, content: "File: src/components/ui/button.tsx\n...", color: "bg-green-500" },
-        { name: "Recent Messages", tokens: 480, content: "User: How do I build a context preview?\n...", color: "bg-orange-500" },
-        { name: "New Message", tokens: testMessage ? testMessage.length / 4 : 0, content: testMessage, color: "bg-zinc-300" },
-      ].filter(s => s.tokens > 0)
-
-      const total = mockSections.reduce((sum, s) => sum + s.tokens, 0)
-      
-      setResults({
-        sections: mockSections,
-        totalTokens: total,
-        maxTokens: 8192 // Example max tokens
+    setError(null)
+    try {
+      const modelMaxTokens = 128000
+      const res = await fetch("/api/context/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          conversationId: conversationId || "",
+          projectId: activeProjectId ?? undefined,
+          workspaceId: activeWorkspaceId ?? undefined,
+          userMessage: testMessage.trim(),
+          modelMaxTokens,
+        }),
       })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setError(json.error || "Failed to assemble context")
+        return
+      }
+      const ctx = json.context
+      setResults({
+        sections: Array.isArray(ctx?.sections) ? ctx.sections : [],
+        totalTokens: Number(ctx?.totalTokens ?? 0),
+        maxTokens: modelMaxTokens,
+      })
+    } catch {
+      setError("Network error building context preview")
+    } finally {
       setIsLoading(false)
-    }, 1000)
+    }
   }
 
   return (
@@ -63,109 +86,107 @@ export function ContextPreview() {
           Context Assembly Preview
         </CardTitle>
         <CardDescription className="text-zinc-400">
-          Simulate how context is built for the LLM.
+          Inspect exact system prompt, memories, summaries, RAG chunks, and message tokens.
         </CardDescription>
       </CardHeader>
-      
+
       <CardContent className="p-4 space-y-4 overflow-auto">
-        <div className="space-y-4">
-          <div className="space-y-2">
-            <Label htmlFor="conv-id">Target Conversation (Optional)</Label>
-            <Input 
-              id="conv-id" 
-              placeholder="Conversation ID"
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <Label htmlFor="conv-select">Target Conversation (Optional)</Label>
+            <select
+              id="conv-select"
               value={conversationId}
               onChange={(e) => setConversationId(e.target.value)}
-              className="bg-zinc-900 border-zinc-800 text-zinc-100"
-            />
+              className="flex h-9 w-full rounded-md border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-sm text-zinc-100"
+            >
+              <option value="">None (project / workspace memories only)</option>
+              {conversations.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.title}
+                </option>
+              ))}
+            </select>
           </div>
-          
-          <div className="space-y-2">
-            <Label htmlFor="test-msg">Test Message</Label>
-            <Textarea 
-              id="test-msg" 
-              placeholder="Type a message to see how it affects context..."
+
+          <div className="space-y-1.5">
+            <Label htmlFor="test-msg">Test Prompt</Label>
+            <Textarea
+              id="test-msg"
+              placeholder="Type a message to simulate token allocation and memory/RAG retrieval..."
               value={testMessage}
               onChange={(e) => setTestMessage(e.target.value)}
-              className="bg-zinc-900 border-zinc-800 text-zinc-100 min-h-[100px] resize-y"
+              className="bg-zinc-900 border-zinc-800 text-zinc-100 min-h-[90px] resize-y"
             />
           </div>
-          
-          <Button 
-            onClick={handlePreview} 
-            disabled={isLoading} 
-            className="w-full bg-zinc-800 hover:bg-zinc-700 text-zinc-100"
+
+          <Button
+            type="button"
+            onClick={() => void handlePreview()}
+            disabled={isLoading || !testMessage.trim()}
+            className="w-full bg-indigo-600 hover:bg-indigo-500 text-white"
           >
             {isLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             Preview Context Build
           </Button>
         </div>
 
-        {results && (
-          <div className="mt-8 space-y-6 pt-6 border-t border-zinc-800">
-            <div className="space-y-2">
-              <div className="flex justify-between text-sm font-medium">
-                <span>Token Usage</span>
-                <span>{Math.round(results.totalTokens).toLocaleString()} / {results.maxTokens.toLocaleString()}</span>
-              </div>
-              
-              {/* Stacked Bar Chart */}
-              <div className="h-3 w-full bg-zinc-900 rounded-full overflow-hidden flex">
-                {results.sections.map((section, idx) => {
-                  const width = `${Math.max((section.tokens / results.maxTokens) * 100, 0.5)}%`
-                  return (
-                    <div 
-                      key={idx}
-                      className={cn("h-full", section.color)}
-                      style={{ width }}
-                      title={`${section.name}: ${Math.round(section.tokens)} tokens`}
-                    />
-                  )
-                })}
-              </div>
-              <div className="flex flex-wrap gap-x-4 gap-y-2 mt-3">
-                {results.sections.map((section, idx) => (
-                  <div key={idx} className="flex items-center gap-1.5 text-xs text-zinc-400">
-                    <div className={cn("w-2 h-2 rounded-full", section.color)} />
-                    {section.name} ({Math.round(section.tokens)})
-                  </div>
-                ))}
-              </div>
-            </div>
+        {error && (
+          <div className="flex items-center gap-2 rounded-md border border-red-900/50 bg-red-950/30 p-3 text-xs text-red-300">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            {error}
+          </div>
+        )}
 
-            <div className="space-y-2">
-              <h4 className="text-sm font-medium text-zinc-300">Context Sections</h4>
-              <div className="space-y-2">
-                {results.sections.map((section, idx) => (
-                  <div key={idx} className="border border-zinc-800 rounded-md overflow-hidden bg-zinc-900/50">
+        {results && (
+          <div className="space-y-3 pt-2 border-t border-zinc-800">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-zinc-400">Estimated Context Budget</span>
+              <span className="font-mono text-zinc-200">
+                {results.totalTokens.toLocaleString()} / {results.maxTokens.toLocaleString()} tokens
+              </span>
+            </div>
+            <Progress
+              value={Math.min(100, (results.totalTokens / results.maxTokens) * 100)}
+              className="h-2"
+              indicatorClassName="bg-indigo-500"
+            />
+
+            <div className="space-y-2 pt-2">
+              {results.sections.map((section, idx) => {
+                const isOpen = expandedSection === section.name
+                const colorClass = SECTION_COLORS[idx % SECTION_COLORS.length]
+                return (
+                  <div
+                    key={section.name}
+                    className="rounded-md border border-zinc-800 bg-zinc-900/50 overflow-hidden"
+                  >
                     <button
-                      onClick={() => setExpandedSection(expandedSection === section.name ? null : section.name)}
-                      className="w-full flex items-center justify-between p-3 text-sm hover:bg-zinc-800/50 transition-colors"
+                      type="button"
+                      onClick={() => setExpandedSection(isOpen ? null : section.name)}
+                      className="w-full flex items-center justify-between px-3 py-2 text-xs hover:bg-zinc-900 cursor-pointer"
                     >
-                      <div className="flex items-center gap-2">
-                        <div className={cn("w-2 h-2 rounded-full", section.color)} />
-                        <span className="font-medium">{section.name}</span>
-                        <span className="text-zinc-500 text-xs">{Math.round(section.tokens)} tokens</span>
-                      </div>
-                      {expandedSection === section.name ? (
-                        <ChevronUp className="h-4 w-4 text-zinc-500" />
-                      ) : (
-                        <ChevronDown className="h-4 w-4 text-zinc-500" />
-                      )}
+                      <span className="flex items-center gap-2 font-medium text-zinc-200">
+                        <span className={`h-2 w-2 rounded-full ${colorClass}`} />
+                        {section.name}
+                      </span>
+                      <span className="flex items-center gap-1.5 text-zinc-400">
+                        {section.tokens.toLocaleString()} tok
+                        {isOpen ? (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        )}
+                      </span>
                     </button>
-                    
-                    {expandedSection === section.name && (
-                      <div className="p-3 border-t border-zinc-800 bg-zinc-950">
-                        <ScrollArea className="h-[200px] w-full">
-                          <pre className="text-xs font-mono text-zinc-400 whitespace-pre-wrap">
-                            {section.content}
-                          </pre>
-                        </ScrollArea>
-                      </div>
+                    {isOpen && (
+                      <pre className="border-t border-zinc-800 bg-zinc-950 p-3 text-[11px] font-mono text-zinc-300 whitespace-pre-wrap max-h-48 overflow-y-auto">
+                        {section.content}
+                      </pre>
                     )}
                   </div>
-                ))}
-              </div>
+                )
+              })}
             </div>
           </div>
         )}

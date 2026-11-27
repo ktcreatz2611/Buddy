@@ -1,15 +1,22 @@
 'use client';
 
-import { useState } from 'react';
+import * as React from 'react';
+import { useState, Suspense } from 'react';
 import { signIn } from 'next-auth/react';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
+import { Sparkles, Loader2 } from 'lucide-react';
 
-/**
- * Login page component
- */
-export default function LoginPage() {
+function getSafeRedirectPath(raw: string | null): string {
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//')) {
+    return '/dashboard';
+  }
+  return raw;
+}
+
+function LoginForm() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -22,73 +29,100 @@ export default function LoginPage() {
 
     try {
       const res = await signIn('credentials', {
-        email,
+        email: email.trim().toLowerCase(),
         password,
         redirect: false,
       });
 
       if (res?.error) {
         setError('Invalid email or password');
-      } else {
-        router.push('/workspace');
-        router.refresh();
+        setLoading(false);
+        return;
       }
-    } catch (err) {
+
+      const target = getSafeRedirectPath(searchParams.get('callbackUrl'));
+      router.push(target);
+      router.refresh();
+    } catch {
       setError('An error occurred during login');
-    } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="w-full max-w-md p-8 bg-white rounded-lg shadow-md border border-gray-200">
-      <h1 className="text-2xl font-bold text-center text-gray-900 mb-6">Log in to Buddy</h1>
-      
+    <div className="w-full max-w-md p-8 bg-zinc-900/80 rounded-xl shadow-2xl border border-zinc-800 backdrop-blur">
+      <div className="flex flex-col items-center mb-6">
+        <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-600 text-white mb-3 shadow-lg shadow-indigo-500/20">
+          <Sparkles className="h-6 w-6" />
+        </div>
+        <h1 className="text-2xl font-bold text-center text-zinc-100">Log in to Buddy</h1>
+        <p className="text-sm text-zinc-400 mt-1">Sign in to your AI workspace</p>
+      </div>
+
       {error && (
-        <div className="p-3 mb-4 text-sm text-red-700 bg-red-100 rounded-md">
+        <div
+          role="alert"
+          className="p-3 mb-4 text-sm text-red-300 bg-red-950/60 border border-red-900/70 rounded-lg"
+        >
           {error}
         </div>
       )}
 
       <form onSubmit={handleSubmit} className="space-y-4">
         <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1" htmlFor="email">Email</label>
+          <label className="block text-sm font-medium text-zinc-300 mb-1.5" htmlFor="email">
+            Email
+          </label>
           <input
             id="email"
             type="email"
+            autoComplete="email"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+            placeholder="you@example.com"
+            className="w-full px-3.5 py-2.5 bg-zinc-950 text-zinc-100 placeholder:text-zinc-500 border border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition-shadow"
             required
           />
         </div>
         <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1" htmlFor="password">Password</label>
+          <label className="block text-sm font-medium text-zinc-300 mb-1.5" htmlFor="password">
+            Password
+          </label>
           <input
             id="password"
             type="password"
+            autoComplete="current-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+            placeholder="••••••••"
+            className="w-full px-3.5 py-2.5 bg-zinc-950 text-zinc-100 placeholder:text-zinc-500 border border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition-shadow"
             required
           />
         </div>
-        
         <button
           type="submit"
           disabled={loading}
-          className="w-full py-2 px-4 bg-blue-600 text-white rounded-md hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+          className="w-full py-2.5 px-4 bg-indigo-600 text-white font-medium rounded-lg hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 focus:ring-offset-zinc-950 disabled:opacity-50 flex items-center justify-center gap-2 transition-colors cursor-pointer"
         >
-          {loading ? 'Logging in...' : 'Log in'}
+          {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+          {loading ? 'Logging in...' : 'Log In'}
         </button>
       </form>
 
-      <p className="mt-4 text-center text-sm text-gray-600">
-        Don't have an account?{' '}
-        <Link href="/register" className="text-blue-600 hover:underline">
-          Sign up
+      <p className="mt-6 text-center text-sm text-zinc-400">
+        Don&apos;t have an account?{' '}
+        <Link href="/register" className="text-indigo-400 hover:text-indigo-300 font-medium hover:underline">
+          Register
         </Link>
       </p>
     </div>
+  );
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense fallback={<div className="w-full max-w-md h-80 bg-zinc-900/50 rounded-xl animate-pulse" />}>
+      <LoginForm />
+    </Suspense>
   );
 }

@@ -80,7 +80,7 @@ export function ClaimCard({ claim }: ClaimCardProps) {
               "text-xs p-2 rounded border-l-2",
               ev.type === "supporting" ? "border-l-emerald-500 bg-emerald-500/5" : "border-l-red-500 bg-red-500/5"
             )}>
-              <p className="text-zinc-300 mb-1 italic">"{ev.text}"</p>
+              <p className="text-zinc-300 mb-1 italic">&ldquo;{ev.text}&rdquo;</p>
               <a href={ev.url} target="_blank" rel="noopener noreferrer" className="text-indigo-400 hover:underline flex items-center gap-1 w-fit">
                 {ev.source} <ExternalLink className="h-2.5 w-2.5" />
               </a>

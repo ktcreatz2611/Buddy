@@ -6,266 +6,275 @@ import { usePathname, useRouter } from "next/navigation"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
-import { MessageSquare, Plus, Settings, Sparkles, Database, GitCompareArrows, FileText, Brain, FlaskConical, Wrench, LayoutDashboard, ClipboardList, Trash2, CreditCard } from "lucide-react"
-
-interface Conversation {
-  id: string
-  title: string
-  updatedAt: string
-}
+import { useWorkspace } from "@/components/providers/workspace-provider"
+import {
+  MessageSquare,
+  Plus,
+  Settings,
+  Sparkles,
+  Database,
+  GitCompareArrows,
+  FileText,
+  Brain,
+  FlaskConical,
+  Wrench,
+  LayoutDashboard,
+  ClipboardList,
+  Trash2,
+  CreditCard,
+  Loader2,
+  User,
+} from "lucide-react"
 
 interface SidebarProps {
   className?: string
+  onNavigate?: () => void
 }
 
-export function Sidebar({ className }: SidebarProps) {
+const NAV_ITEMS = [
+  { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/compare", label: "Compare", icon: GitCompareArrows },
+  { href: "/documents", label: "Documents", icon: FileText },
+  { href: "/research", label: "Research", icon: FlaskConical },
+  { href: "/tools", label: "Tools", icon: Wrench },
+  { href: "/memories", label: "Memory", icon: Brain },
+] as const
+
+const SETTINGS_ITEMS = [
+  { href: "/settings/general", label: "General", icon: Settings },
+  { href: "/settings/providers", label: "Providers", icon: Database },
+  { href: "/settings/budget", label: "Budget", icon: CreditCard },
+  { href: "/settings/audit", label: "Audit Log", icon: ClipboardList },
+] as const
+
+export function Sidebar({ className, onNavigate }: SidebarProps) {
   const pathname = usePathname()
   const router = useRouter()
-  const [conversations, setConversations] = React.useState<Conversation[]>([])
-  const [loading, setLoading] = React.useState(false)
-  const [projectId, setProjectId] = React.useState<string | null>(null)
+  const {
+    user,
+    workspaces,
+    activeWorkspaceId,
+    setActiveWorkspaceId,
+    activeProjectId,
+    conversations,
+    loading: workspaceLoading,
+    createConversation,
+    deleteConversation,
+  } = useWorkspace()
 
-  // Fetch the user's default project and conversations
-  React.useEffect(() => {
-    async function load() {
-      try {
-        // Get user's workspace and project
-        const wsRes = await fetch('/api/workspaces')
-        if (!wsRes.ok) return
-        const wsData = await wsRes.json()
-        const workspace = wsData.data?.[0]
-        if (!workspace) return
-
-        const projRes = await fetch(`/api/projects?workspaceId=${workspace.id}`)
-        if (!projRes.ok) return
-        const projData = await projRes.json()
-        const project = projData.data?.[0]
-        if (!project) return
-        setProjectId(project.id)
-
-        const convRes = await fetch(`/api/conversations?projectId=${project.id}`)
-        if (!convRes.ok) return
-        const convData = await convRes.json()
-        setConversations(convData.data || [])
-      } catch (e) {
-        // Silently fail — sidebar still works without conversations
-      }
-    }
-    load()
-  }, [pathname]) // Refresh when navigating
+  const [creating, setCreating] = React.useState(false)
+  const [deletingId, setDeletingId] = React.useState<string | null>(null)
 
   const handleNewConversation = async () => {
-    if (!projectId || loading) return
-    setLoading(true)
+    if (!activeProjectId || creating) return
+    setCreating(true)
     try {
-      const res = await fetch('/api/conversations', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectId, title: 'New Conversation' }),
-      })
-      if (res.ok) {
-        const data = await res.json()
-        const newConv = data.data
-        setConversations(prev => [newConv, ...prev])
-        router.push(`/chat/${newConv.id}`)
+      const created = await createConversation("New Conversation")
+      if (created) {
+        onNavigate?.()
+        router.push(`/chat/${created.id}`)
       }
-    } catch (e) {
-      console.error('Failed to create conversation:', e)
     } finally {
-      setLoading(false)
+      setCreating(false)
     }
   }
 
   const handleDelete = async (e: React.MouseEvent, convId: string) => {
     e.preventDefault()
     e.stopPropagation()
+    if (deletingId) return
+    setDeletingId(convId)
     try {
-      const res = await fetch(`/api/conversations/${convId}`, { method: 'DELETE' })
-      if (res.ok) {
-        setConversations(prev => prev.filter(c => c.id !== convId))
-        if (pathname === `/chat/${convId}`) {
-          router.push('/dashboard')
-        }
+      const ok = await deleteConversation(convId)
+      if (ok && pathname === `/chat/${convId}`) {
+        router.push("/dashboard")
       }
-    } catch (e) {
-      console.error('Failed to delete conversation:', e)
+    } finally {
+      setDeletingId(null)
     }
   }
 
+  const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId)
+
   return (
-    <div className={cn("flex h-full flex-col bg-zinc-950 border-r border-zinc-800 text-zinc-300", className)}>
+    <div
+      className={cn(
+        "flex h-full min-h-0 flex-col bg-zinc-950 border-r border-zinc-800 text-zinc-300",
+        className,
+      )}
+    >
       {/* Header */}
-      <div className="flex h-14 items-center px-4 border-b border-zinc-800 gap-2">
-        <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white">
-          <Sparkles className="h-5 w-5" />
-        </div>
-        <span className="font-semibold text-zinc-100 tracking-tight">Buddy</span>
+      <div className="flex h-14 shrink-0 items-center justify-between px-4 border-b border-zinc-800">
+        <Link
+          href="/dashboard"
+          onClick={onNavigate}
+          className="flex items-center gap-2.5 hover:opacity-90 transition-opacity"
+        >
+          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm shadow-indigo-500/30">
+            <Sparkles className="h-4.5 w-4.5" />
+          </div>
+          <div className="min-w-0">
+            <span className="font-semibold text-zinc-100 tracking-tight block leading-tight">
+              Buddy
+            </span>
+            {activeWorkspace && (
+              <span className="text-[11px] text-zinc-500 truncate block max-w-[150px]">
+                {activeWorkspace.name}
+              </span>
+            )}
+          </div>
+        </Link>
       </div>
 
+      {/* Workspace selector if user has multiple */}
+      {workspaces.length > 1 && (
+        <div className="px-3 pt-3">
+          <select
+            aria-label="Select workspace"
+            value={activeWorkspaceId ?? ""}
+            onChange={(e) => setActiveWorkspaceId(e.target.value)}
+            className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+          >
+            {workspaces.map((ws) => (
+              <option key={ws.id} value={ws.id}>
+                {ws.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
       {/* New Chat Button */}
-      <div className="p-4">
+      <div className="p-3 shrink-0">
         <Button
           onClick={handleNewConversation}
-          disabled={loading || !projectId}
+          disabled={creating || workspaceLoading || !activeProjectId}
           className="w-full justify-start gap-2 bg-zinc-900 text-zinc-100 hover:bg-zinc-800 border border-zinc-800 shadow-sm disabled:opacity-50"
         >
-          <Plus className="h-4 w-4" />
-          {loading ? 'Creating...' : 'New Conversation'}
+          {creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+          {creating ? "Creating..." : "New Conversation"}
         </Button>
       </div>
 
       {/* Conversations List */}
-      <ScrollArea className="flex-1 px-3">
-        <div className="space-y-1 py-2">
+      <ScrollArea className="flex-1 min-h-0 px-3">
+        <div className="space-y-1 pb-2">
           {conversations.length > 0 && (
-            <p className="px-2 text-xs font-medium text-zinc-500 mb-2">Recent</p>
+            <p className="px-2 text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-1.5">
+              Recent Chats
+            </p>
           )}
-          {conversations.map((conv) => (
-            <Link key={conv.id} href={`/chat/${conv.id}`}>
-              <div className="group relative">
-                <Button
-                  variant="ghost"
-                  className={cn(
-                    "w-full justify-start gap-2 h-10 px-2 font-normal truncate pr-8",
-                    pathname === `/chat/${conv.id}` 
-                      ? "bg-zinc-800 text-zinc-100" 
-                      : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-                  )}
+          {conversations.map((conv) => {
+            const isActive = pathname === `/chat/${conv.id}`
+            return (
+              <div
+                key={conv.id}
+                className={cn(
+                  "group relative flex items-center rounded-md transition-colors",
+                  isActive
+                    ? "bg-zinc-800/90 text-zinc-100"
+                    : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200",
+                )}
+              >
+                <Link
+                  href={`/chat/${conv.id}`}
+                  onClick={onNavigate}
+                  className="flex flex-1 min-w-0 items-center gap-2 h-9 pl-2.5 pr-8 text-sm font-normal"
                 >
-                  <MessageSquare className="h-4 w-4 shrink-0" />
+                  <MessageSquare className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
                   <span className="truncate">{conv.title}</span>
-                </Button>
+                </Link>
                 <button
-                  onClick={(e) => handleDelete(e, conv.id)}
-                  className="absolute right-1 top-1/2 -translate-y-1/2 p-1.5 rounded-md opacity-0 group-hover:opacity-100 hover:bg-red-900/50 text-zinc-500 hover:text-red-400 transition-all"
+                  type="button"
+                  onClick={(e) => void handleDelete(e, conv.id)}
+                  disabled={deletingId === conv.id}
+                  aria-label={`Delete conversation ${conv.title}`}
                   title="Delete conversation"
+                  className="absolute right-1.5 p-1 rounded opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 hover:bg-red-950/70 text-zinc-500 hover:text-red-400 transition-all cursor-pointer"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  {deletingId === conv.id ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-3.5 w-3.5" />
+                  )}
                 </button>
               </div>
-            </Link>
-          ))}
-          {conversations.length === 0 && projectId && (
-            <p className="px-2 text-xs text-zinc-600 italic">No conversations yet</p>
+            )
+          })}
+          {!workspaceLoading && conversations.length === 0 && activeProjectId && (
+            <p className="px-2 text-xs text-zinc-500 italic py-1">No conversations yet</p>
           )}
         </div>
       </ScrollArea>
 
       {/* Footer Navigation */}
-      <div className="p-4 border-t border-zinc-800 flex flex-col gap-1">
-        <Link href="/dashboard">
-          <Button variant="ghost" className={cn(
-            "w-full justify-start gap-2 h-9 px-2",
-            pathname?.startsWith('/dashboard')
-              ? "bg-zinc-800 text-zinc-100"
-              : "text-zinc-400 hover:text-zinc-100"
-          )}>
-            <LayoutDashboard className="h-4 w-4" />
-            Dashboard
-          </Button>
-        </Link>
-        <Link href="/compare">
-          <Button variant="ghost" className={cn(
-            "w-full justify-start gap-2 h-9 px-2",
-            pathname?.startsWith('/compare')
-              ? "bg-zinc-800 text-zinc-100"
-              : "text-zinc-400 hover:text-zinc-100"
-          )}>
-            <GitCompareArrows className="h-4 w-4" />
-            Compare
-          </Button>
-        </Link>
-        <Link href="/documents">
-          <Button variant="ghost" className={cn(
-            "w-full justify-start gap-2 h-9 px-2",
-            pathname?.startsWith('/documents')
-              ? "bg-zinc-800 text-zinc-100"
-              : "text-zinc-400 hover:text-zinc-100"
-          )}>
-            <FileText className="h-4 w-4" />
-            Documents
-          </Button>
-        </Link>
-        <Link href="/research">
-          <Button variant="ghost" className={cn(
-            "w-full justify-start gap-2 h-9 px-2",
-            pathname?.startsWith('/research')
-              ? "bg-zinc-800 text-zinc-100"
-              : "text-zinc-400 hover:text-zinc-100"
-          )}>
-            <FlaskConical className="h-4 w-4" />
-            Research
-          </Button>
-        </Link>
-        <Link href="/tools">
-          <Button variant="ghost" className={cn(
-            "w-full justify-start gap-2 h-9 px-2",
-            pathname?.startsWith('/tools')
-              ? "bg-zinc-800 text-zinc-100"
-              : "text-zinc-400 hover:text-zinc-100"
-          )}>
-            <Wrench className="h-4 w-4" />
-            Tools
-          </Button>
-        </Link>
-        <Link href="/memories">
-          <Button variant="ghost" className={cn(
-            "w-full justify-start gap-2 h-9 px-2",
-            pathname?.startsWith('/memories')
-              ? "bg-zinc-800 text-zinc-100"
-              : "text-zinc-400 hover:text-zinc-100"
-          )}>
-            <Brain className="h-4 w-4" />
-            Memory
-          </Button>
-        </Link>
+      <div className="p-3 border-t border-zinc-800 flex flex-col gap-0.5 shrink-0">
+        {NAV_ITEMS.map(({ href, label, icon: Icon }) => {
+          const active = pathname?.startsWith(href)
+          return (
+            <Link key={href} href={href} onClick={onNavigate}>
+              <Button
+                variant="ghost"
+                className={cn(
+                  "w-full justify-start gap-2.5 h-8 px-2.5 text-sm font-normal",
+                  active
+                    ? "bg-zinc-800 text-zinc-100 font-medium"
+                    : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100",
+                )}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                {label}
+              </Button>
+            </Link>
+          )
+        })}
+
         <div className="pt-2 pb-1 mt-1">
-          <p className="px-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">Settings</p>
+          <p className="px-2.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+            Settings
+          </p>
         </div>
-        <Link href="/settings/general">
-          <Button variant="ghost" className={cn(
-            "w-full justify-start gap-2 h-9 px-2",
-            pathname?.startsWith('/settings/general')
-              ? "bg-zinc-800 text-zinc-100"
-              : "text-zinc-400 hover:text-zinc-100"
-          )}>
-            <Settings className="h-4 w-4" />
-            General
-          </Button>
-        </Link>
-        <Link href="/settings/providers">
-          <Button variant="ghost" className={cn(
-            "w-full justify-start gap-2 h-9 px-2",
-            pathname?.startsWith('/settings/providers') || pathname === '/settings'
-              ? "bg-zinc-800 text-zinc-100"
-              : "text-zinc-400 hover:text-zinc-100"
-          )}>
-            <Database className="h-4 w-4" />
-            Providers
-          </Button>
-        </Link>
-        <Link href="/settings/budget">
-          <Button variant="ghost" className={cn(
-            "w-full justify-start gap-2 h-9 px-2",
-            pathname?.startsWith('/settings/budget')
-              ? "bg-zinc-800 text-zinc-100"
-              : "text-zinc-400 hover:text-zinc-100"
-          )}>
-            <CreditCard className="h-4 w-4" />
-            Budget
-          </Button>
-        </Link>
-        <Link href="/settings/audit">
-          <Button variant="ghost" className={cn(
-            "w-full justify-start gap-2 h-9 px-2",
-            pathname?.startsWith('/settings/audit')
-              ? "bg-zinc-800 text-zinc-100"
-              : "text-zinc-400 hover:text-zinc-100"
-          )}>
-            <ClipboardList className="h-4 w-4" />
-            Audit Log
-          </Button>
-        </Link>
+
+        {SETTINGS_ITEMS.map(({ href, label, icon: Icon }) => {
+          const active =
+            pathname?.startsWith(href) || (href === "/settings/providers" && pathname === "/settings")
+          return (
+            <Link key={href} href={href} onClick={onNavigate}>
+              <Button
+                variant="ghost"
+                className={cn(
+                  "w-full justify-start gap-2.5 h-8 px-2.5 text-sm font-normal",
+                  active
+                    ? "bg-zinc-800 text-zinc-100 font-medium"
+                    : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100",
+                )}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                {label}
+              </Button>
+            </Link>
+          )
+        })}
+
+        {user && (
+          <Link
+            href="/settings/general"
+            onClick={onNavigate}
+            className="mt-2 flex items-center gap-2.5 rounded-lg border border-zinc-800/80 bg-zinc-900/50 px-2.5 py-2 hover:bg-zinc-900 transition-colors"
+          >
+            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+              <User className="h-3.5 w-3.5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-medium text-zinc-200 truncate">
+                {user.name || "Buddy User"}
+              </p>
+              {user.email && (
+                <p className="text-[11px] text-zinc-500 truncate">{user.email}</p>
+              )}
+            </div>
+          </Link>
+        )}
       </div>
     </div>
   )

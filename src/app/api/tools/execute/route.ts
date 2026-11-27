@@ -1,42 +1,77 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
+import { z } from 'zod';
 import { executeTool } from '@/lib/tools/executor';
+import {
+  getUserPrimaryWorkspaceId,
+  parseJson,
+  requireAuth,
+  requireProjectAccess,
+  requireWorkspaceMember,
+} from '@/lib/api/auth-guard';
+
+const executeToolSchema = z.object({
+  tool: z.string().trim().min(1).max(64),
+  input: z.unknown().default({}),
+  projectId: z.string().uuid().optional(),
+  workspaceId: z.string().uuid().optional(),
+});
+
+const USER_RUNNABLE_TOOLS = [
+  'calculator',
+  'web_search',
+  'url_retrieve',
+  'file_search',
+  'code_execute',
+];
 
 export async function POST(req: NextRequest) {
+  const authRes = await requireAuth();
+  if ('response' in authRes) return authRes.response;
+
+  const bodyRes = await parseJson(req, executeToolSchema);
+  if ('response' in bodyRes) return bodyRes.response;
+
+  const { tool, input, projectId, workspaceId: explicitWorkspaceId } = bodyRes.data;
+
   try {
-    const session = await auth();
-    if (!session || !session.user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    let resolvedWorkspaceId: string | undefined;
+    let resolvedProjectId: string | undefined = projectId;
+    let callerRole = 'user';
+
+    if (projectId) {
+      const access = await requireProjectAccess(projectId, authRes.userId);
+      if ('response' in access) return access.response;
+      resolvedWorkspaceId = access.workspaceId;
+      resolvedProjectId = access.project.id;
+      callerRole = access.member.role;
+    } else if (explicitWorkspaceId) {
+      const access = await requireWorkspaceMember(explicitWorkspaceId, authRes.userId);
+      if ('response' in access) return access.response;
+      resolvedWorkspaceId = explicitWorkspaceId;
+      callerRole = access.member.role;
+    } else {
+      const primaryWorkspaceId = await getUserPrimaryWorkspaceId(authRes.userId);
+      if (primaryWorkspaceId) {
+        resolvedWorkspaceId = primaryWorkspaceId;
+      }
     }
 
-    const body = await req.json();
-    const { tool, input } = body;
-
-    if (!tool || typeof tool !== 'string') {
-      return NextResponse.json({ error: 'Tool name is required' }, { status: 400 });
-    }
-
-    // Prepare execution context based on session and constraints
-    const ctx = {
-      userId: session.user.id || 'unknown',
-      sessionId: 'session-stub',
-      remainingBudget: { turns: 10, tokens: 10000, wallClockMs: 60000 },
+    const result = await executeTool(tool, input, {
+      userId: authRes.userId,
+      workspaceId: resolvedWorkspaceId,
+      projectId: resolvedProjectId,
+      remainingBudget: { turns: 1, tokens: 10000, wallClockMs: 15000 },
       timeout: 15000,
-      callerRole: 'user', // Default role
-      allowedTools: ['*'], // Allowing all for now; enforce via policies later
-    };
+      callerRole,
+      allowedTools: USER_RUNNABLE_TOOLS,
+    });
 
-    const result = await executeTool(tool, input, ctx);
-
-    // Note: Tool results are ALWAYS treated as data per spec §13.
-    // The executor ensures no prompt-injection parsing happens here.
     return NextResponse.json(result);
-
   } catch (error) {
-    console.error('Tool execution error:', error);
+    console.error('[POST /api/tools/execute] Error:', error);
     return NextResponse.json(
       { error: 'Internal server error during tool execution' },
-      { status: 500 }
+      { status: 500 },
     );
   }
 }
